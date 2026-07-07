@@ -1,5 +1,6 @@
 node_modules/
 .multi-agent/runs/
 .multi-agent/presets.json
+.multi-agent/*.log
 .DS_Store
 Thumbs.db

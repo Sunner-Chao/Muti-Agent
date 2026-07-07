@@ -1,10 +1,141 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
+
+class NamespacedLruCache {
+  constructor(namespace, { capacity = 128, ttlMs = 0 } = {}) {
+    this.namespace = String(namespace || "").trim().replace(/:+$/g, "");
+    this.capacity = Math.max(1, Number(capacity) || 1);
+    this.ttlMs = Math.max(0, Number(ttlMs) || 0);
+    this.items = new Map();
+    this.stats = {
+      hits: 0,
+      misses: 0,
+      sets: 0,
+      deletes: 0,
+      evictions: 0
+    };
+  }
+
+  fullKey(key) {
+    const text = String(key || "").trim();
+    if (!text) return "";
+    if (!this.namespace) return text.replace(/^:+/g, "");
+    const prefix = `${this.namespace}:`;
+    if (text.startsWith(prefix)) return text;
+    return `${prefix}${text.replace(/^:+/g, "")}`;
+  }
+
+  get(key, version = "") {
+    const fullKey = this.fullKey(key);
+    if (!fullKey) {
+      this.stats.misses += 1;
+      return undefined;
+    }
+    const entry = this.items.get(fullKey);
+    if (!entry || this.isExpired(entry) || entry.version !== String(version || "")) {
+      if (entry) this.items.delete(fullKey);
+      this.stats.misses += 1;
+      return undefined;
+    }
+    this.items.delete(fullKey);
+    entry.touchedAt = Date.now();
+    this.items.set(fullKey, entry);
+    this.stats.hits += 1;
+    return entry.value;
+  }
+
+  set(key, value, { version = "", ttlMs = this.ttlMs } = {}) {
+    const fullKey = this.fullKey(key);
+    if (!fullKey) return;
+    if (this.items.has(fullKey)) this.items.delete(fullKey);
+    this.items.set(fullKey, {
+      value,
+      version: String(version || ""),
+      expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
+      createdAt: Date.now(),
+      touchedAt: Date.now()
+    });
+    this.stats.sets += 1;
+    this.prune();
+  }
+
+  delete(key) {
+    const fullKey = this.fullKey(key);
+    if (fullKey && this.items.delete(fullKey)) {
+      this.stats.deletes += 1;
+      return true;
+    }
+    return false;
+  }
+
+  deleteByPrefix(prefix) {
+    const fullPrefix = this.fullKey(prefix);
+    if (!fullPrefix) return 0;
+    const prefixVariants = [
+      `${fullPrefix}:`,
+      `${fullPrefix}/`,
+      `${fullPrefix}\\`
+    ];
+    let deleted = 0;
+    for (const key of this.items.keys()) {
+      if (key === fullPrefix || prefixVariants.some((variant) => key.startsWith(variant))) {
+        this.items.delete(key);
+        deleted += 1;
+      }
+    }
+    this.stats.deletes += deleted;
+    return deleted;
+  }
+
+  clear() {
+    const deleted = this.items.size;
+    this.items.clear();
+    this.stats.deletes += deleted;
+    return deleted;
+  }
+
+  isExpired(entry) {
+    return entry.expiresAt > 0 && entry.expiresAt <= Date.now();
+  }
+
+  prune() {
+    for (const [key, entry] of this.items) {
+      if (this.isExpired(entry)) {
+        this.items.delete(key);
+        this.stats.evictions += 1;
+      }
+    }
+    while (this.items.size > this.capacity) {
+      const oldestKey = this.items.keys().next().value;
+      this.items.delete(oldestKey);
+      this.stats.evictions += 1;
+    }
+  }
+
+  snapshot() {
+    this.prune();
+    const totalLookups = this.stats.hits + this.stats.misses;
+    return {
+      namespace: this.namespace,
+      total: this.items.size,
+      capacity: this.capacity,
+      ttlMs: this.ttlMs,
+      algo: "lru",
+      hits: this.stats.hits,
+      misses: this.stats.misses,
+      sets: this.stats.sets,
+      deletes: this.stats.deletes,
+      evictions: this.stats.evictions,
+      hitRate: totalLookups > 0 ? this.stats.hits / totalLookups : 0
+    };
+  }
+}
 
 const AGENTS = new Set(["claude", "codex"]);
 const CLAUDE_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
@@ -12,6 +143,14 @@ const CODEX_EFFORTS = new Set(["", "minimal", "low", "medium", "high", "xhigh"])
 const DEFAULT_TIMEOUT_MIN = 30;
 const DEFAULT_RUN_PAGE_SIZE = 12;
 const DEFAULT_UI_PORT = 4768;
+const CACHE_VERSION = "cc-team-cache-v2";
+const READ_CACHE = {
+  uiHtml: new NamespacedLruCache("cc-team:ui:v1", { capacity: 1 }),
+  presets: new NamespacedLruCache("cc-team:presets:v1", { capacity: 64, ttlMs: 10 * 60 * 1000 }),
+  runPages: new NamespacedLruCache("cc-team:runs:pages:v1", { capacity: 128, ttlMs: 3000 }),
+  runMeta: new NamespacedLruCache("cc-team:runs:meta:v1", { capacity: 1024, ttlMs: 5 * 60 * 1000 }),
+  artifacts: new NamespacedLruCache("cc-team:runs:artifacts:v1", { capacity: 256, ttlMs: 10 * 60 * 1000 })
+};
 
 const WORKFLOWS = {
   pair: {
@@ -58,12 +197,21 @@ const WORKFLOWS = {
   }
 };
 
-main().catch((error) => {
+const ROOT_COMMAND = process.argv[2] || "help";
+
+main().then(() => {
+  if (ROOT_COMMAND !== "ui") {
+    process.exit(process.exitCode || 0);
+  }
+}).catch((error) => {
   console.error(`\ncc-team failed: ${error.message}`);
   if (process.env.DEBUG) {
     console.error(error.stack);
   }
   process.exitCode = 1;
+  if (ROOT_COMMAND !== "ui") {
+    process.exit(1);
+  }
 });
 
 async function main() {
@@ -110,13 +258,16 @@ function parseOptions(args) {
     dryRun: false,
     json: false,
     skipReview: false,
+    skipCodex: process.env.CC_TEAM_SKIP_CODEX === "1",
     timeoutMin: DEFAULT_TIMEOUT_MIN,
     workspace: process.cwd(),
     lead: "claude",
     workflow: "pair",
     rounds: undefined,
+    agentFallback: process.env.CC_TEAM_AGENT_FALLBACK === "1",
     claudeModel: process.env.CC_TEAM_CLAUDE_MODEL || "",
     codexModel: process.env.CC_TEAM_CODEX_MODEL || "",
+    codexProvider: process.env.CC_TEAM_CODEX_PROVIDER || "",
     effort: process.env.CC_TEAM_EFFORT || "",
     claudeEffort: process.env.CC_TEAM_CLAUDE_EFFORT || "",
     codexEffort: process.env.CC_TEAM_CODEX_EFFORT || "",
@@ -175,6 +326,9 @@ function parseOptions(args) {
       case "codex-model":
         options.codexModel = nextValue();
         break;
+      case "codex-provider":
+        options.codexProvider = nextValue();
+        break;
       case "effort":
       case "reasoning-effort":
         options.effort = nextValue();
@@ -199,6 +353,16 @@ function parseOptions(args) {
         break;
       case "skip-review":
         options.skipReview = true;
+        break;
+      case "skip-codex":
+        options.skipCodex = true;
+        break;
+      case "agent-fallback":
+        options.agentFallback = true;
+        break;
+      case "no-agent-fallback":
+      case "strict-agents":
+        options.agentFallback = false;
         break;
       default:
         throw new Error(`Unknown option "${rawKey}"`);
@@ -374,17 +538,27 @@ async function commandUi(options) {
       const url = new URL(request.url, `http://${options.host}:${options.port}`);
 
       if (request.method === "GET" && url.pathname === "/") {
-        sendHtml(response, renderUiHtml());
+        sendHtml(response, renderUiHtml(), request);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/cache") {
+        sendJson(response, getReadCacheStats(), 200, "private, max-age=2", request);
+        return;
+      }
+
+      if (request.method === "DELETE" && url.pathname === "/api/cache") {
+        sendJson(response, clearReadCache());
         return;
       }
 
       if (request.method === "GET" && url.pathname === "/api/modes") {
-        sendJson(response, getWorkflowList());
+        sendJson(response, getWorkflowList(), 200, "private, max-age=3600", request);
         return;
       }
 
       if (request.method === "GET" && url.pathname === "/api/presets") {
-        sendJson(response, loadPresets(workspace));
+        sendJson(response, loadPresets(workspace), 200, "private, max-age=5, stale-while-revalidate=30", request);
         return;
       }
 
@@ -403,7 +577,7 @@ async function commandUi(options) {
       if (request.method === "GET" && url.pathname === "/api/runs") {
         const offset = Number(url.searchParams.get("offset") || 0);
         const limit = Number(url.searchParams.get("limit") || DEFAULT_RUN_PAGE_SIZE);
-        sendJson(response, listRuns(workspace, { offset, limit }));
+        sendJson(response, listRuns(workspace, { offset, limit }), 200, "private, max-age=2, stale-while-revalidate=10", request);
         return;
       }
 
@@ -438,7 +612,7 @@ async function commandUi(options) {
       const artifactMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/files\/(.+)$/);
       if (request.method === "GET" && artifactMatch) {
         const content = readRunArtifact(workspace, artifactMatch[1], artifactMatch[2]);
-        sendText(response, content);
+        sendText(response, content, 200, "private, max-age=300", request);
         return;
       }
 
@@ -717,6 +891,24 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
   const invocation = buildInvocation(agent, mode, context.workspace, resultFile, options);
   writeFileSync(commandFile, `${formatCommand(invocation.command, invocation.args)}\n`, "utf8");
 
+  if (agent === "codex" && options.skipCodex) {
+    const skippedText = [
+      `# ${label}`,
+      "",
+      "Codex was skipped for this run because `--skip-codex` or `CC_TEAM_SKIP_CODEX=1` was enabled.",
+      "",
+      "Reason:",
+      "- The local Codex CLI provider/auth check failed before this workflow started.",
+      "- This artifact is intentionally present so downstream stages can see that the Codex branch was unavailable.",
+      ""
+    ].join("\n");
+    writeFileSync(resultFile, skippedText, "utf8");
+    writeFileSync(stdoutFile, skippedText, "utf8");
+    writeFileSync(stderrFile, "", "utf8");
+    console.log(`skipped ${label} (codex disabled)`);
+    return;
+  }
+
   if (options.dryRun) {
     const dryRunText = [
       `# ${label}`,
@@ -741,11 +933,38 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
     cwd: context.workspace,
     input: prompt,
     timeoutMs: options.timeoutMin * 60_000,
-    allowFailure: false
+    allowFailure: true,
+    completionFile: agent === "codex" ? resultFile : ""
   });
 
   writeFileSync(stdoutFile, result.stdout, "utf8");
   writeFileSync(stderrFile, result.stderr, "utf8");
+
+  if (result.code !== 0) {
+    const failure = formatProcessFailure(invocation.command, invocation.args, result);
+    if (canUseExistingAgentArtifact(agent, resultFile, result)) {
+      appendArtifactWarning(resultFile, [
+        `Codex process exited with code ${result.code} after writing this artifact.`,
+        "The artifact is preserved because it is non-empty; review it before using for high-stakes work."
+      ].join(" "));
+      console.log(`done    ${label} (artifact preserved after process warning)`);
+      return;
+    }
+    if (!options.agentFallback) {
+      throw new Error(failure);
+    }
+    await runAgentFallback({
+      originalAgent: agent,
+      mode,
+      prompt,
+      context,
+      options,
+      label,
+      resultFile,
+      failure
+    });
+    return;
+  }
 
   if (agent === "claude" || !existsSync(resultFile)) {
     const output = result.stdout.trim() || result.stderr.trim();
@@ -755,10 +974,135 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
   console.log(`done    ${label}`);
 }
 
+function canUseExistingAgentArtifact(agent, resultFile, result) {
+  if (agent !== "codex" || result.code !== 124) return false;
+  if (!existsSync(resultFile)) return false;
+  try {
+    return statSync(resultFile).isFile() && statSync(resultFile).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function appendArtifactWarning(file, warning) {
+  const body = readFileSync(file, "utf8").trim();
+  const note = [
+    "",
+    "> Process warning: " + warning,
+    ""
+  ].join("\n");
+  writeFileSync(file, `${body}${note}`, "utf8");
+}
+
+async function runAgentFallback({ originalAgent, mode, prompt, context, options, label, resultFile, failure }) {
+  const fallbackAgent = oppositeAgent(originalAgent);
+  const fallbackPrompt = buildAgentFallbackPrompt(originalAgent, fallbackAgent, prompt, failure);
+  const fallbackCommandFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.command.txt`);
+  const fallbackPromptFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.prompt.md`);
+  const fallbackStdoutFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.stdout.txt`);
+  const fallbackStderrFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.stderr.txt`);
+  const fallbackFailureFile = join(context.runDir, `${label}.failure.md`);
+  const fallbackInvocation = buildInvocation(fallbackAgent, mode, context.workspace, resultFile, options);
+
+  console.log(`fallback ${label}: ${originalAgent} -> ${fallbackAgent}`);
+  writeFileSync(fallbackFailureFile, buildAgentFailureMarkdown(originalAgent, failure), "utf8");
+  writeFileSync(fallbackPromptFile, fallbackPrompt, "utf8");
+  writeFileSync(fallbackCommandFile, `${formatCommand(fallbackInvocation.command, fallbackInvocation.args)}\n`, "utf8");
+  if (existsSync(resultFile)) rmSync(resultFile, { force: true });
+
+  const fallbackResult = await runProcess(fallbackInvocation.command, fallbackInvocation.args, {
+    cwd: context.workspace,
+    input: fallbackPrompt,
+    timeoutMs: options.timeoutMin * 60_000,
+    allowFailure: true,
+    completionFile: fallbackAgent === "codex" ? resultFile : ""
+  });
+
+  writeFileSync(fallbackStdoutFile, fallbackResult.stdout, "utf8");
+  writeFileSync(fallbackStderrFile, fallbackResult.stderr, "utf8");
+
+  if (fallbackResult.code !== 0) {
+    if (canUseExistingAgentArtifact(fallbackAgent, resultFile, fallbackResult)) {
+      appendArtifactWarning(resultFile, [
+        `${fallbackAgent} fallback process exited with code ${fallbackResult.code} after writing this artifact.`,
+        "The artifact is preserved because it is non-empty; review it before using for high-stakes work."
+      ].join(" "));
+      prependFallbackNotice(resultFile, originalAgent, fallbackAgent, failure);
+      console.log(`done    ${label} (${fallbackAgent} fallback artifact preserved)`);
+      return;
+    }
+    const fallbackFailure = formatProcessFailure(fallbackInvocation.command, fallbackInvocation.args, fallbackResult);
+    throw new Error([
+      failure,
+      "",
+      `Fallback ${fallbackAgent} also failed:`,
+      fallbackFailure
+    ].join("\n"));
+  }
+
+  if (fallbackAgent === "claude" || !existsSync(resultFile)) {
+    const output = fallbackResult.stdout.trim() || fallbackResult.stderr.trim();
+    writeFileSync(resultFile, `${output}\n`, "utf8");
+  }
+
+  prependFallbackNotice(resultFile, originalAgent, fallbackAgent, failure);
+  console.log(`done    ${label} (${fallbackAgent} fallback)`);
+}
+
+function buildAgentFallbackPrompt(originalAgent, fallbackAgent, prompt, failure) {
+  return [
+    `You are ${fallbackAgent} acting as an emergency fallback for the unavailable ${originalAgent} agent.`,
+    "",
+    "The multi-agent workflow must keep moving, but you must be transparent:",
+    `- Produce the artifact originally requested from ${originalAgent}.`,
+    `- Clearly state that this artifact was generated by ${fallbackAgent} as a fallback.`,
+    "- Preserve the original role's perspective as much as possible.",
+    "- Do not edit files unless the original prompt explicitly allowed it.",
+    "",
+    "Original agent failure:",
+    "",
+    "```text",
+    compactFailureForPrompt(failure),
+    "```",
+    "",
+    "Original prompt:",
+    "",
+    prompt
+  ].join("\n");
+}
+
+function buildAgentFailureMarkdown(agent, failure) {
+  return [
+    `# ${agent} agent failure`,
+    "",
+    "The primary agent could not complete this artifact. The workflow may continue through a fallback agent if enabled.",
+    "",
+    "```text",
+    failure.trim(),
+    "```",
+    ""
+  ].join("\n");
+}
+
+function prependFallbackNotice(file, originalAgent, fallbackAgent, failure) {
+  const body = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
+  const notice = [
+    `> Fallback notice: ${originalAgent} failed, so ${fallbackAgent} generated this artifact to keep the staged workflow moving.`,
+    `> Primary failure: ${compactFailureForPrompt(failure).split("\n")[0]}`,
+    ""
+  ].join("\n");
+  writeFileSync(file, `${notice}${body}\n`, "utf8");
+}
+
+function compactFailureForPrompt(failure) {
+  return String(failure || "").trim().slice(0, 2000);
+}
+
 function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
   if (agent === "codex") {
     const sandbox = mode === "implement" ? "workspace-write" : "read-only";
     const modelArgs = options.codexModel ? ["-m", options.codexModel] : [];
+    const providerArgs = options.codexProvider ? ["-c", `model_provider=${options.codexProvider}`] : [];
     const effortArgs = options.codexEffort ? ["-c", `model_reasoning_effort=${options.codexEffort}`] : [];
     return {
       command: "codex",
@@ -767,6 +1111,7 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
         "never",
         "exec",
         ...modelArgs,
+        ...providerArgs,
         ...effortArgs,
         "-C",
         workspace,
@@ -997,11 +1342,13 @@ function writeRunManifest(context, options) {
     reviewer: getReviewer(options),
     claudeModel: options.claudeModel || "",
     codexModel: options.codexModel || "",
+    codexProvider: options.codexProvider || "",
     effort: options.effort || "",
     claudeEffort: options.claudeEffort || "",
     codexEffort: options.codexEffort || "",
     dryRun: Boolean(options.dryRun),
     skipReview: Boolean(options.skipReview),
+    skipCodex: Boolean(options.skipCodex),
     timeoutMin: options.timeoutMin,
     rounds: options.rounds || workflow.defaultRounds
   };
@@ -1126,14 +1473,26 @@ function readLatestMatching(runDir, pattern) {
 
 function loadPresets(workspace) {
   const file = getPresetsFile(workspace);
-  if (!existsSync(file)) return { presets: [] };
+  const version = getFileVersion(file);
+  const cached = READ_CACHE.presets.get(file, version);
+  if (cached) return cloneJson(cached);
+
+  if (!existsSync(file)) {
+    const empty = { presets: [] };
+    READ_CACHE.presets.set(file, empty, { version });
+    return cloneJson(empty);
+  }
 
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8"));
     const presets = Array.isArray(parsed.presets) ? parsed.presets : [];
-    return { presets };
+    const value = { presets };
+    READ_CACHE.presets.set(file, value, { version });
+    return cloneJson(value);
   } catch {
-    return { presets: [] };
+    const empty = { presets: [] };
+    READ_CACHE.presets.set(file, empty, { version });
+    return cloneJson(empty);
   }
 }
 
@@ -1152,6 +1511,7 @@ function savePreset(workspace, body) {
   const presets = current.presets.filter((item) => item.id !== id);
   presets.unshift(preset);
   writePresetsFile(workspace, { presets });
+  READ_CACHE.presets.delete(getPresetsFile(workspace));
   return { ok: true, preset, presets };
 }
 
@@ -1160,6 +1520,7 @@ function deletePreset(workspace, rawId) {
   const current = loadPresets(workspace);
   const presets = current.presets.filter((item) => item.id !== id);
   writePresetsFile(workspace, { presets });
+  READ_CACHE.presets.delete(getPresetsFile(workspace));
   return { ok: true, presets };
 }
 
@@ -1176,7 +1537,8 @@ function sanitizePresetConfig(config) {
     codexEffort: String(config.codexEffort || ""),
     task: String(config.task || ""),
     dryRun: Boolean(config.dryRun),
-    skipReview: Boolean(config.skipReview)
+    skipReview: Boolean(config.skipReview),
+    agentFallback: config.agentFallback !== false
   };
 }
 
@@ -1252,6 +1614,9 @@ function startUiJob(body, { workspace, script, jobs }) {
   if (body.skipReview) {
     args.push("--skip-review");
   }
+  if (body.agentFallback !== false) {
+    args.push("--agent-fallback");
+  }
 
   args.push(task);
 
@@ -1270,6 +1635,7 @@ function startUiJob(body, { workspace, script, jobs }) {
     claudeEffort,
     codexEffort,
     task,
+    agentFallback: body.agentFallback !== false,
     command: formatCommand(process.execPath, args),
     log: ""
   };
@@ -1304,53 +1670,33 @@ function startUiJob(body, { workspace, script, jobs }) {
 
 function listRuns(workspace, { offset = 0, limit = DEFAULT_RUN_PAGE_SIZE } = {}) {
   const root = getRunsRoot(workspace);
+  const safeOffset = Math.max(0, Number.isFinite(offset) ? offset : 0);
+  const safeLimit = Math.min(50, Math.max(1, Number.isFinite(limit) ? limit : DEFAULT_RUN_PAGE_SIZE));
+  const rootVersion = getRunsRootVersion(root);
+  const pageKey = `${root}:${safeOffset}:${safeLimit}`;
+  const cached = READ_CACHE.runPages.get(pageKey, rootVersion);
+  if (cached) return cloneJson(cached);
+
   if (!existsSync(root)) {
-    return { runs: [], total: 0, offset: 0, limit, nextOffset: 0, hasMore: false };
+    const empty = { runs: [], total: 0, offset: safeOffset, limit: safeLimit, nextOffset: 0, hasMore: false };
+    READ_CACHE.runPages.set(pageKey, empty, { version: rootVersion });
+    return cloneJson(empty);
   }
 
   const allRuns = readdirSync(root)
     .map((name) => {
       const runDir = join(root, name);
-      if (!statSync(runDir).isDirectory()) return null;
-
-      const manifestPath = join(runDir, "manifest.json");
-      const manifest = existsSync(manifestPath)
-        ? JSON.parse(readFileSync(manifestPath, "utf8"))
-        : {};
-      const files = readdirSync(runDir)
-        .filter((file) => statSync(join(runDir, file)).isFile())
-        .map((file) => ({
-          name: file,
-          size: statSync(join(runDir, file)).size
-        }));
-
-      return {
-        name,
-        path: runDir,
-        modifiedAt: statSync(runDir).mtime.toISOString(),
-        workflow: manifest.workflow || inferWorkflowFromRunName(name),
-        workflowLabel: manifest.workflowLabel || (WORKFLOWS[manifest.workflow]?.label ?? ""),
-        task: manifest.task || "",
-        lead: manifest.lead || "",
-        reviewer: manifest.reviewer || "",
-        claudeModel: manifest.claudeModel || "",
-        codexModel: manifest.codexModel || "",
-        effort: manifest.effort || "",
-        claudeEffort: manifest.claudeEffort || manifest.effort || "",
-        codexEffort: manifest.codexEffort || manifest.effort || "",
-        dryRun: Boolean(manifest.dryRun),
-        files
-      };
+      const runStats = statSync(runDir);
+      if (!runStats.isDirectory()) return null;
+      return readRunMetaCached(runDir, name, runStats);
     })
     .filter(Boolean)
     .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 
-  const safeOffset = Math.max(0, Number.isFinite(offset) ? offset : 0);
-  const safeLimit = Math.min(50, Math.max(1, Number.isFinite(limit) ? limit : DEFAULT_RUN_PAGE_SIZE));
   const runs = allRuns.slice(safeOffset, safeOffset + safeLimit);
   const nextOffset = safeOffset + runs.length;
 
-  return {
+  const result = {
     runs,
     total: allRuns.length,
     offset: safeOffset,
@@ -1358,6 +1704,60 @@ function listRuns(workspace, { offset = 0, limit = DEFAULT_RUN_PAGE_SIZE } = {})
     nextOffset,
     hasMore: nextOffset < allRuns.length
   };
+  READ_CACHE.runPages.set(pageKey, result, { version: rootVersion });
+  return cloneJson(result);
+}
+
+function readRunMetaCached(runDir, name, runStats) {
+  const filesWithMeta = readdirSync(runDir)
+    .map((file) => {
+      const filePath = join(runDir, file);
+      const stats = statSync(filePath);
+      if (!stats.isFile()) return null;
+      return {
+        name: file,
+        size: stats.size,
+        mtimeMs: stats.mtimeMs
+      };
+    })
+    .filter(Boolean);
+  const version = [
+    runStats.mtimeMs,
+    ...filesWithMeta.map((file) => `${file.name}:${file.size}:${file.mtimeMs}`)
+  ].join("|");
+  const cached = READ_CACHE.runMeta.get(runDir, version);
+  if (cached) return cloneJson(cached);
+
+  const manifestPath = join(runDir, "manifest.json");
+  let manifest = {};
+  if (existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {
+      manifest = {};
+    }
+  }
+
+  const modifiedAtMs = Math.max(runStats.mtimeMs, ...filesWithMeta.map((file) => file.mtimeMs));
+  const value = {
+    name,
+    path: runDir,
+    modifiedAt: new Date(modifiedAtMs).toISOString(),
+    workflow: manifest.workflow || inferWorkflowFromRunName(name),
+    workflowLabel: manifest.workflowLabel || (WORKFLOWS[manifest.workflow]?.label ?? ""),
+    task: manifest.task || "",
+    lead: manifest.lead || "",
+    reviewer: manifest.reviewer || "",
+    claudeModel: manifest.claudeModel || "",
+    codexModel: manifest.codexModel || "",
+    effort: manifest.effort || "",
+    claudeEffort: manifest.claudeEffort || manifest.effort || "",
+    codexEffort: manifest.codexEffort || manifest.effort || "",
+    dryRun: Boolean(manifest.dryRun),
+    files: filesWithMeta.map((file) => ({ name: file.name, size: file.size }))
+  };
+  READ_CACHE.runMeta.set(runDir, value, { version });
+  return cloneJson(value);
 }
 
 function clearRunHistory(workspace) {
@@ -1366,11 +1766,38 @@ function clearRunHistory(workspace) {
   const removed = existsSync(root) ? readdirSync(root).length : 0;
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
+  clearRunReadCaches(root);
   return { ok: true, removed };
 }
 
 function getRunsRoot(workspace) {
   return resolve(workspace, ".multi-agent", "runs");
+}
+
+function getRunsRootVersion(root) {
+  if (!existsSync(root)) return "missing";
+  const rootStats = statSync(root);
+  const entries = readdirSync(root)
+    .map((name) => {
+      const path = join(root, name);
+      try {
+        const stats = statSync(path);
+        return stats.isDirectory() ? `${name}:${stats.mtimeMs}:${stats.size}` : "";
+      } catch {
+        return "";
+      }
+    })
+    .filter(Boolean)
+    .sort()
+    .join("|");
+  return `${rootStats.mtimeMs}:${entries}`;
+}
+
+function clearRunReadCaches(root) {
+  const safeRoot = resolve(root);
+  return READ_CACHE.runPages.deleteByPrefix(safeRoot)
+    + READ_CACHE.runMeta.deleteByPrefix(safeRoot)
+    + READ_CACHE.artifacts.deleteByPrefix(safeRoot);
 }
 
 function assertRunsRootIsSafe(workspace, root) {
@@ -1396,11 +1823,27 @@ function readRunArtifact(workspace, runName, fileName) {
   if (!existsSync(file) || !statSync(file).isFile()) {
     throw new Error("Artifact not found");
   }
-  return readFileSync(file, "utf8");
+  const version = getFileVersion(file);
+  const cached = READ_CACHE.artifacts.get(file, version);
+  if (cached !== undefined) return cached;
+
+  const content = readFileSync(file, "utf8");
+  READ_CACHE.artifacts.set(file, content, { version });
+  return content;
 }
 
 function inferWorkflowFromRunName(name) {
   return Object.keys(WORKFLOWS).find((workflow) => name.includes(`-${workflow}-`)) || "pair";
+}
+
+function getFileVersion(file) {
+  if (!existsSync(file)) return "missing";
+  const stats = statSync(file);
+  return `${stats.mtimeMs}:${stats.size}`;
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
 }
 
 function readJsonBody(request) {
@@ -1423,38 +1866,105 @@ function readJsonBody(request) {
   });
 }
 
-function sendJson(response, payload, status = 200) {
+function getReadCacheStats() {
+  const caches = Object.fromEntries(
+    Object.entries(READ_CACHE).map(([name, cache]) => [name, cache.snapshot()])
+  );
+  const totals = Object.values(caches).reduce((memo, item) => {
+    memo.total += item.total;
+    memo.capacity += item.capacity;
+    memo.hits += item.hits;
+    memo.misses += item.misses;
+    memo.sets += item.sets;
+    memo.deletes += item.deletes;
+    memo.evictions += item.evictions;
+    return memo;
+  }, { total: 0, capacity: 0, hits: 0, misses: 0, sets: 0, deletes: 0, evictions: 0 });
+  const totalLookups = totals.hits + totals.misses;
+  totals.hitRate = totalLookups > 0 ? totals.hits / totalLookups : 0;
+  return {
+    cacheVersion: CACHE_VERSION,
+    generatedAt: new Date().toISOString(),
+    caches,
+    totals
+  };
+}
+
+function clearReadCache() {
+  const removed = Object.fromEntries(
+    Object.entries(READ_CACHE).map(([name, cache]) => [name, cache.clear()])
+  );
+  return {
+    ok: true,
+    cacheVersion: CACHE_VERSION,
+    removed
+  };
+}
+
+function sendJson(response, payload, status = 200, cacheControl = "no-store", request = null) {
   const body = JSON.stringify(payload, null, 2);
-  response.writeHead(status, {
+  sendBody(response, request, body, status, {
     "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store"
+    "cache-control": cacheControl
   });
-  response.end(body);
 }
 
-function sendHtml(response, body) {
-  response.writeHead(200, {
+function sendHtml(response, body, request = null) {
+  sendBody(response, request, body, 200, {
     "content-type": "text/html; charset=utf-8",
-    "cache-control": "no-store"
+    "cache-control": "no-cache"
   });
+}
+
+function sendText(response, body, status = 200, cacheControl = "private, max-age=300", request = null) {
+  sendBody(response, request, body, status, {
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": cacheControl
+  });
+}
+
+function sendBody(response, request, body, status, headers) {
+  const etag = responseEtag(body);
+  const responseHeaders = {
+    ...headers,
+    "cache-version": CACHE_VERSION,
+    etag
+  };
+  if (status === 200 && etagMatches(request?.headers?.["if-none-match"], etag)) {
+    response.writeHead(304, responseHeaders);
+    response.end();
+    return;
+  }
+  response.writeHead(status, responseHeaders);
   response.end(body);
 }
 
-function sendText(response, body) {
-  response.writeHead(200, {
-    "content-type": "text/plain; charset=utf-8",
-    "cache-control": "no-store"
+function responseEtag(body) {
+  return `"${createHash("sha1").update(String(body)).digest("hex").slice(0, 16)}"`;
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false;
+  const expected = normalizeEtag(etag);
+  return String(header).split(",").some((item) => {
+    return normalizeEtag(item.trim()) === expected;
   });
-  response.end(body);
+}
+
+function normalizeEtag(value) {
+  return String(value || "").trim().replace(/^W\//, "").replace(/^"|"$/g, "");
 }
 
 function renderUiHtml() {
-  return `<!doctype html>
+  const cached = READ_CACHE.uiHtml.get("index", CACHE_VERSION);
+  if (cached) return cached;
+
+  const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Claude + Codex Team</title>
+  <title>Claude + Codex 协作台</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -1585,7 +2095,7 @@ function renderUiHtml() {
       font-weight: 600;
       color: var(--muted);
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0;
     }
     select, input, textarea, button { font: inherit; letter-spacing: 0; }
     select, input, textarea {
@@ -1682,7 +2192,7 @@ function renderUiHtml() {
       font-size: 11px;
       font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
+      letter-spacing: 0;
       color: var(--muted);
       background: var(--surface-2);
       border-bottom: 1px solid var(--border);
@@ -1701,6 +2211,86 @@ function renderUiHtml() {
       font-size: 11px;
       color: var(--muted);
     }
+    /* ── Recommendations ── */
+    .recommendations {
+      display: grid;
+    }
+    .recommendation {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+    }
+    .recommendation:first-child { border-top: none; }
+    .recommendation:hover { background: var(--surface-2); }
+    .recommendation-title {
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .recommendation-desc {
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .recommendation button {
+      padding: 6px 10px;
+      white-space: nowrap;
+    }
+    /* ── Cache stats ── */
+    .cache-stats {
+      display: grid;
+      gap: 0;
+    }
+    .cache-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .cache-pill {
+      display: inline-flex;
+      gap: 5px;
+      align-items: baseline;
+      padding: 3px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 11.5px;
+      background: var(--bg);
+    }
+    .cache-pill strong {
+      color: var(--ink-2);
+      font-size: 12px;
+    }
+    .cache-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      align-items: center;
+    }
+    .cache-row:first-child { border-top: none; }
+    .cache-name {
+      color: var(--ink-2);
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .cache-detail {
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+    .cache-rate {
+      color: var(--accent-2);
+      font: 700 12px/1 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      white-space: nowrap;
+    }
     /* ── Log ── */
     .log {
       min-height: 220px;
@@ -1716,7 +2306,7 @@ function renderUiHtml() {
       border-top: 1px solid var(--border);
     }
     .log:empty::before {
-      content: '$ waiting for job...';
+      content: '$ 等待任务...';
       color: var(--muted);
       font-style: italic;
     }
@@ -1910,46 +2500,46 @@ function renderUiHtml() {
   <header>
     <div class="header-brand">
       <div class="header-logo">C</div>
-      <h1>Claude + Codex Team</h1>
+      <h1>Claude + Codex 协作台</h1>
     </div>
     <div class="header-badge">
       <span class="dot"></span>
-      <span id="workspace">local</span>
+      <span id="workspace">本地</span>
     </div>
   </header>
   <main>
     <div class="col-left">
       <section>
         <div class="panel-head">
-          <h2>Task</h2>
-          <span class="workspace">local orchestrator</span>
+          <h2>任务</h2>
+          <span class="workspace">本地编排器</span>
         </div>
         <div class="form">
-          <label>Preset
+          <label>预设
             <select id="presetSelect">
-              <option value="">Manual config</option>
+              <option value="">手动配置</option>
             </select>
           </label>
           <div class="grid">
-            <label>Preset name
-              <input id="presetName" placeholder="e.g. Sonnet high review">
+            <label>预设名称
+              <input id="presetName" placeholder="例如：桌面应用多轮修复">
             </label>
             <div class="actions" style="align-items:end">
-              <button class="secondary" id="savePreset" type="button">Save</button>
-              <button class="danger" id="deletePreset" type="button">Delete</button>
+              <button class="secondary" id="savePreset" type="button">保存</button>
+              <button class="danger" id="deletePreset" type="button">删除</button>
             </div>
           </div>
-          <label>Workflow
+          <label>协作模式
             <select id="workflow"></select>
           </label>
           <div class="grid">
-            <label>Lead
+            <label>主实现
               <select id="lead">
                 <option value="claude">claude</option>
                 <option value="codex">codex</option>
               </select>
             </label>
-            <label>Reviewer
+            <label>复审
               <select id="reviewer">
                 <option value="codex">codex</option>
                 <option value="claude">claude</option>
@@ -1957,79 +2547,97 @@ function renderUiHtml() {
             </label>
           </div>
           <div class="grid">
-            <label>Rounds
+            <label>轮数
               <input id="rounds" type="number" min="1" value="1">
             </label>
-            <label>Timeout (min)
+            <label>超时（分钟）
               <input id="timeoutMin" type="number" min="1" value="30">
             </label>
           </div>
           <div class="grid">
-            <label>Claude model
-              <input id="claudeModel" placeholder="default">
+            <label>Claude 模型
+              <input id="claudeModel" placeholder="默认">
             </label>
-            <label>Codex model
-              <input id="codexModel" placeholder="default">
+            <label>Codex 模型
+              <input id="codexModel" placeholder="默认">
             </label>
           </div>
-          <label>Reasoning effort
+          <label>推理强度
             <div class="grid">
-              <select id="claudeEffort" title="Claude effort">
-                <option value="">Claude default</option>
-                <option value="low">Claude low</option>
-                <option value="medium">Claude medium</option>
-                <option value="high">Claude high</option>
-                <option value="xhigh">Claude xhigh</option>
-                <option value="max">Claude max</option>
+              <select id="claudeEffort" title="Claude 推理强度">
+                <option value="">Claude 默认</option>
+                <option value="low">Claude 低</option>
+                <option value="medium">Claude 中</option>
+                <option value="high">Claude 高</option>
+                <option value="xhigh">Claude 极高</option>
+                <option value="max">Claude 最高</option>
               </select>
-              <select id="codexEffort" title="Codex effort">
-                <option value="">Codex default</option>
-                <option value="minimal">Codex minimal</option>
-                <option value="low">Codex low</option>
-                <option value="medium">Codex medium</option>
-                <option value="high">Codex high</option>
-                <option value="xhigh">Codex xhigh</option>
+              <select id="codexEffort" title="Codex 推理强度">
+                <option value="">Codex 默认</option>
+                <option value="minimal">Codex 最小</option>
+                <option value="low">Codex 低</option>
+                <option value="medium">Codex 中</option>
+                <option value="high">Codex 高</option>
+                <option value="xhigh">Codex 极高</option>
               </select>
             </div>
           </label>
-          <label>Prompt
+          <label>任务描述
             <textarea id="task" placeholder="描述你要让 Claude + Codex 协作完成的本地项目任务…"></textarea>
           </label>
           <div class="checks">
-            <label><input id="dryRun" type="checkbox" checked> Dry run</label>
-            <label><input id="skipReview" type="checkbox"> Skip review</label>
+            <label><input id="dryRun" type="checkbox" checked> 只生成提示词</label>
+            <label><input id="skipReview" type="checkbox"> 跳过复审</label>
+            <label><input id="agentFallback" type="checkbox" checked> 网关失败时接力</label>
           </div>
           <div class="actions">
-            <button class="primary" id="start">&#9654; Start</button>
-            <button class="secondary" id="refresh" type="button">&#8635; Refresh</button>
+            <button class="primary" id="start">&#9654; 开始</button>
+            <button class="secondary" id="refresh" type="button">&#8635; 刷新</button>
           </div>
         </div>
         <table class="mode-table">
-          <thead><tr><th>Mode</th><th>Source</th><th>Behavior</th></tr></thead>
+          <thead><tr><th>模式</th><th>来源</th><th>适用方式</th></tr></thead>
           <tbody id="modes"></tbody>
         </table>
+      </section>
+      <section>
+        <div class="panel-head">
+          <h2>阶段预设</h2>
+          <span class="workspace">SynthChat-Dev 成熟化流程</span>
+        </div>
+        <div class="recommendations" id="recommendations"></div>
       </section>
     </div>
     <div class="col-right">
       <section>
         <div class="panel-head">
-          <h2>Job</h2>
-          <span class="status idle" id="jobStatus">idle</span>
+          <h2>运行任务</h2>
+          <span class="status idle" id="jobStatus">空闲</span>
         </div>
         <pre class="log" id="log"></pre>
       </section>
       <section>
         <div class="panel-head">
-          <h2>Run History</h2>
+          <h2>读取缓存</h2>
           <div class="panel-actions">
-            <span class="workspace">.multi-agent/runs</span>
-            <button class="danger" id="clearRuns" type="button">Clear</button>
+            <span class="workspace" id="cacheVersion">未加载</span>
+            <button class="secondary" id="refreshCache" type="button">刷新</button>
           </div>
         </div>
-        <div class="runs" id="runs"><div class="empty">No runs yet</div></div>
+        <div class="cache-stats" id="cacheStats"><div class="empty">正在读取缓存统计...</div></div>
+      </section>
+      <section>
+        <div class="panel-head">
+          <h2>运行历史</h2>
+          <div class="panel-actions">
+            <span class="workspace">.multi-agent/runs</span>
+            <button class="danger" id="clearRuns" type="button">清空</button>
+          </div>
+        </div>
+        <div class="runs" id="runs"><div class="empty">暂无运行记录</div></div>
         <div class="artifact" id="artifact">
           <div class="artifact-header">
-            <span id="artifactName">artifact</span>
+            <span id="artifactName">产物</span>
             <button class="artifact-close" id="artifactClose" type="button">&#x2715;</button>
           </div>
           <pre id="artifactText"></pre>
@@ -2045,30 +2653,326 @@ function renderUiHtml() {
     var runsHasMore = true;
     var runsLoading = false;
     var runPageSize = 12;
+    var apiCache = new Map();
+    var artifactCache = new Map();
+    var cacheStatsTimer = null;
+    var workflowText = {
+      "pair": {
+        label: "日常协作",
+        source: "claude-consensus + 本地交接",
+        summary: "适合小修小改：双方独立规划，单个主实现写入，另一方复审。"
+      },
+      "codex-bridge": {
+        label: "Codex 桥接",
+        source: "codex-plugin-cc",
+        summary: "适合 Claude 主导时让 Codex 做外部专家、救援顾问和复审。"
+      },
+      "ensemble": {
+        label: "多轮推进",
+        source: "ensemble",
+        summary: "适合桌面级智能体应用的修复、完善、优化、重构和升级，推荐 2 轮。"
+      },
+      "swarm": {
+        label: "任务拆解",
+        source: "claude-swarm + Ruflo",
+        summary: "适合大任务先拆依赖、风险和阶段，再由一个主实现串行落地。"
+      },
+      "consensus": {
+        label: "共识评审",
+        source: "claude-consensus",
+        summary: "适合架构评估、升级路线和方案评审；默认只读，不改文件。"
+      },
+      "auto-review": {
+        label: "双重复审",
+        source: "Every Code",
+        summary: "适合发版前质量门：一个主实现完成后，Claude 与 Codex 并行检查 diff。"
+      }
+    };
+    function stageTask(stageTitle, stageGoal, deliverables, extra) {
+      return [
+        "你们正在协作完善 E:\\SynthChat\\SynthChat-Dev，这是一个 Tauri + React + Rust 的桌面 agent 应用。",
+        "",
+        "当前阶段：" + stageTitle,
+        "",
+        "阶段目标：",
+        stageGoal,
+        "",
+        "阶段衔接要求：",
+        "- 先读取 E:\\SynthChat\\Multi-Agent\\.multi-agent\\runs 中最近相关阶段产物，吸收上一阶段结论。",
+        "- 如果上一阶段产物缺失，先基于当前代码库自洽推进，并明确缺失信息。",
+        "- 不要重复已经完成的分析；本阶段输出要能作为下一阶段输入。",
+        "",
+        "必须先读：",
+        "- E:\\SynthChat\\SynthChat-Dev\\package.json / README.md",
+        "- E:\\SynthChat\\SynthChat-Dev\\src\\App.tsx",
+        "- E:\\SynthChat\\SynthChat-Dev\\src\\panels\\ChatExperience.tsx",
+        "- E:\\SynthChat\\SynthChat-Dev\\src\\lib\\**",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\agent.rs",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\agent\\**",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\llm\\**",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\mcp.rs",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\skills.rs",
+        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\docs\\hermes-agent-capability-audit.md",
+        "- E:\\SynthChat\\SynthChat-Dev\\src\\lib\\__tests__\\**",
+        "",
+        "工作要求：",
+        "- 先只读分析，再提出计划；除非本阶段明确要求实现或修复。",
+        "- 不做大范围重写。",
+        "- 每次修改都必须有可运行验证。",
+        "- 对话链路优先于边缘功能：用户消息 → agent 选择 → LLM/工具调用 → 流式事件 → UI 展示 → 持久化 → 错误恢复。",
+        "- 输出必须包含：发现、风险、建议、待测清单、下一阶段输入。",
+        "",
+        "本阶段交付物：",
+        deliverables,
+        extra || ""
+      ].filter(Boolean).join("\\n");
+    }
+    var recommendations = [
+      {
+        id: "phase-1-audit",
+        title: "阶段 1：项目体检",
+        desc: "全量理解 SynthChat-Dev 架构、对话链路、agent 能力、测试覆盖和高风险断点。",
+        workflow: "consensus",
+        rounds: 1,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 1：全量理解项目",
+          "全面理解 SynthChat-Dev 的架构，不要改代码。",
+          "1. 项目架构图：前端、Tauri bridge、Rust agent runtime、LLM transport、MCP、skills、store、chat UI。\\n2. 对话链路时序图：用户输入到 assistant 消息落 UI 的全过程。\\n3. agent 能力地图：模型、工具、记忆、审批、队列、运行记录、MCP、技能、插件、浏览器/终端/文件能力。\\n4. 当前测试覆盖地图。\\n5. 最大 20 个高风险断点。",
+          "验收：必须引用具体文件路径和函数/模块，不得提出泛泛建议。"
+        )
+      },
+      {
+        id: "phase-2-matrix",
+        title: "阶段 2：主流能力矩阵",
+        desc: "借鉴 Claude Code、Codex、Windsurf、LangGraph、AutoGen、CrewAI、OpenHands 的关键机制。",
+        workflow: "consensus",
+        rounds: 1,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 2：主流 agent 能力借鉴",
+          "基于官方文档和 SynthChat-Dev 现状，产出可吸收能力矩阵；不要照搬实现。",
+          "每行包含：参考对象、核心机制、SynthChat-Dev 当前是否已有类似实现、应该借鉴的最小功能、不应现阶段实现的复杂功能、对话链路收益、测试方式。\\n优先级：P0 = 直接影响对话链路成功率；P1 = 影响成熟桌面体验；P2 = 长期增强。",
+          "重点对象：Claude Code subagents/hooks/memory/MCP/permissions/sessions；Codex sandbox/approval/review/AGENTS.md；Windsurf memories/rules/skills/workflows/MCP；LangGraph durable execution/streaming/HITL/checkpoint；AutoGen/CrewAI 多 agent 编排；OpenHands runtime/sandbox/tools。"
+        )
+      },
+      {
+        id: "phase-3-test-design",
+        title: "阶段 3：链路测试设计",
+        desc: "设计真实可执行的 agent 对话链路测试方案，先不修 bug。",
+        workflow: "pair",
+        rounds: 1,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 3：对话链路测试设计",
+          "为 SynthChat-Dev 设计真实可执行的 agent 对话链路测试方案，先不要修 bug。",
+          "测试必须覆盖：普通聊天、流式输出、thinking/tool 展示、agent 选择、mock 文件/记忆/MCP 工具、审批/拒绝/取消、provider/tool/stream 错误恢复、刷新后持久化、agent queue、MessageList/ToolMessage/ThinkingCards/ManagedProcessMessage UI 可见性。",
+          "产物：测试用例清单；哪些用 Vitest；哪些用 Rust cargo test；哪些需要 Tauri/mock harness；最小可先通过的 MVP 测试集。"
+        )
+      },
+      {
+        id: "phase-4-test-harness",
+        title: "阶段 4：测试闭环实现",
+        desc: "实现最小测试闭环，让对话链路可被自动验证。",
+        workflow: "ensemble",
+        rounds: 2,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 4：先建可测闭环",
+          "实现最小测试闭环，目标不是功能大改，而是让对话链路可被自动验证。",
+          "优先做：deterministic mock LLM/provider；mock tool event 输入；conversation/message merge 测试；agent run event 到 UI store 的测试；失败/取消/重试测试；保持现有 UI 行为不破坏。",
+          "验证命令：npm test；npm run build；在 src-tauri 下 cargo fmt --all；在 src-tauri 下 cargo check；必要时只跑 focused cargo test。"
+        )
+      },
+      {
+        id: "phase-5-feature-sim",
+        title: "阶段 5：功能组模拟修复",
+        desc: "每次只拿一组 agent 功能，先复现再最小修复并补回归。",
+        workflow: "ensemble",
+        rounds: 2,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 5：真实模拟所有 agent 功能",
+          "基于阶段 4 的测试 harness，真实模拟 SynthChat-Dev 的 agent 功能链路。本轮先选择最高风险的一组功能处理。",
+          "能力组：A 记忆与 persona；B MCP 与 tool search；C 文件/终端/浏览器工具；D approval/abort/safety；E agent queue/run management；F provider transport/fallback；G UI streaming/tool cards/error display。",
+          "要求：先写失败测试或复现脚本；再做最小修复；不允许为了过测试删除真实逻辑；修复后补充回归用例。"
+        )
+      },
+      {
+        id: "phase-6-hardening",
+        title: "阶段 6：成熟化升级",
+        desc: "从功能能跑升级到成熟桌面 agent 应用，输出 P0/P1/P2 路线图并执行 P0。",
+        workflow: "swarm",
+        rounds: 1,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 6：成熟桌面 agent 应用优化",
+          "把 SynthChat-Dev 从功能能跑升级到成熟桌面 agent 应用。",
+          "按这些维度给升级计划并优先执行 P0：稳定性、安全性、可观测性、用户体验、记忆系统、扩展性、测试成熟度、打包发布。",
+          "输出 P0/P1/P2 路线图，每个 P0 必须可测试。执行时先拆解，再用多轮推进落地。"
+        )
+      },
+      {
+        id: "phase-7-release-review",
+        title: "阶段 7：最终复审",
+        desc: "发版前双重复审，判断是否达到成熟桌面 agent MVP。",
+        workflow: "auto-review",
+        rounds: 1,
+        lead: "codex",
+        reviewer: "claude",
+        agentFallback: true,
+        dryRun: false,
+        skipReview: false,
+        task: stageTask(
+          "阶段 7：最终验收",
+          "进行发版前双重复审，检查是否达到成熟桌面 agent MVP。",
+          "重点检查：对话链路是否真的从输入到 UI 完成；agent 功能是否只是 mock 通过，还是真实 runtime 可达；测试是否覆盖成功、失败、取消、重试；是否有敏感路径/密钥/危险命令风险；是否有 UI 状态错乱、重复消息、流式残留；是否有 Windows 桌面/Tauri 特有问题。",
+          "输出：阻断问题、非阻断问题、建议补测、是否达到成熟桌面 agent MVP。"
+        )
+      }
+    ];
+    var cacheLabels = {
+      uiHtml: "界面模板",
+      presets: "预设列表",
+      runPages: "历史分页",
+      runMeta: "运行元信息",
+      artifacts: "运行产物"
+    };
 
     function el(id) { return document.getElementById(id); }
     function esc(str) {
       return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
+    async function cachedJson(url, ttlMs, force) {
+      var cached = apiCache.get(url);
+      if (!force && cached && Date.now() - cached.time < ttlMs) return cached.data;
+      var data = await fetch(url).then(function (r) { return r.json(); });
+      apiCache.set(url, { time: Date.now(), data: data });
+      if (url !== "/api/cache") scheduleCacheStatsRefresh();
+      return data;
+    }
+    function clearApiCache(prefix) {
+      apiCache.forEach(function (_, key) {
+        if (key.indexOf(prefix) === 0) apiCache.delete(key);
+      });
+    }
+    function pct(value) {
+      return Math.round(Number(value || 0) * 100) + "%";
+    }
+    function cacheSizeText(item) {
+      return (item.total || 0) + "/" + (item.capacity || 0) + " 项";
+    }
+    function scheduleCacheStatsRefresh() {
+      if (cacheStatsTimer) clearTimeout(cacheStatsTimer);
+      cacheStatsTimer = setTimeout(loadCacheStats, 180);
+    }
+    async function loadCacheStats() {
+      cacheStatsTimer = null;
+      try {
+        var data = await fetch("/api/cache", { cache: "no-store" }).then(function (r) { return r.json(); });
+        renderCacheStats(data);
+      } catch {
+        el("cacheStats").innerHTML = '<div class="empty">缓存统计暂时不可用</div>';
+      }
+    }
+    function renderCacheStats(data) {
+      var caches = data.caches || {};
+      var totals = data.totals || {};
+      el("cacheVersion").textContent = data.cacheVersion || "当前版本";
+      var summary = '<div class="cache-summary">'
+        + '<span class="cache-pill">总命中率 <strong>' + pct(totals.hitRate) + '</strong></span>'
+        + '<span class="cache-pill">命中 <strong>' + (totals.hits || 0) + '</strong></span>'
+        + '<span class="cache-pill">未命中 <strong>' + (totals.misses || 0) + '</strong></span>'
+        + '<span class="cache-pill">容量 <strong>' + (totals.total || 0) + '/' + (totals.capacity || 0) + '</strong></span>'
+        + '</div>';
+      var rows = Object.keys(cacheLabels).map(function (name) {
+        var item = caches[name] || {};
+        return '<div class="cache-row">'
+          + '<div><div class="cache-name">' + esc(cacheLabels[name]) + '</div>'
+          + '<div class="cache-detail">' + cacheSizeText(item) + ' · 命中 ' + (item.hits || 0)
+          + ' · 未命中 ' + (item.misses || 0) + ' · TTL ' + Math.round((item.ttlMs || 0) / 1000) + ' 秒</div></div>'
+          + '<div class="cache-rate">' + pct(item.hitRate) + '</div>'
+          + '</div>';
+      }).join("");
+      el("cacheStats").innerHTML = summary + rows;
+    }
+    function workflowLabel(mode) {
+      return (workflowText[mode.id] && workflowText[mode.id].label) || mode.label || mode.id;
+    }
+    function workflowSummary(mode) {
+      return (workflowText[mode.id] && workflowText[mode.id].summary) || mode.summary || "";
+    }
+    function workflowSource(mode) {
+      return (workflowText[mode.id] && workflowText[mode.id].source) || mode.source || "";
+    }
+    function statusText(status) {
+      return {
+        idle: "空闲",
+        starting: "启动中",
+        running: "运行中",
+        complete: "完成",
+        failed: "失败",
+        "dry-run": "演练",
+        run: "运行"
+      }[status] || status || "未知";
+    }
+    function statusClass(status) {
+      if (status === "starting") return "running";
+      return status || "idle";
+    }
 
     async function loadModes() {
-      modes = await fetch("/api/modes").then(function (r) { return r.json(); });
+      modes = await cachedJson("/api/modes", 60 * 60 * 1000);
       el("workflow").innerHTML = modes.map(function (mode) {
-        return '<option value="' + esc(mode.id) + '">' + esc(mode.id) + ' — ' + esc(mode.label) + '</option>';
+        return '<option value="' + esc(mode.id) + '">' + esc(workflowLabel(mode)) + '</option>';
       }).join("");
       el("modes").innerHTML = modes.map(function (mode) {
-        return '<tr><td><strong>' + esc(mode.id) + '</strong></td>'
-          + '<td class="mode-source">' + esc(mode.source) + '</td>'
-          + '<td>' + esc(mode.summary) + '</td></tr>';
+        return '<tr><td><strong>' + esc(workflowLabel(mode)) + '</strong></td>'
+          + '<td class="mode-source">' + esc(workflowSource(mode)) + '</td>'
+          + '<td>' + esc(workflowSummary(mode)) + '</td></tr>';
       }).join("");
       updateRoundsDefault();
     }
 
     async function loadPresets() {
-      var data = await fetch("/api/presets").then(function (r) { return r.json(); });
+      var data = await cachedJson("/api/presets", 10 * 60 * 1000);
       presets = data.presets || [];
-      el("presetSelect").innerHTML = '<option value="">Manual config</option>' + presets.map(function (preset) {
+      el("presetSelect").innerHTML = '<option value="">手动配置</option>' + presets.map(function (preset) {
         return '<option value="' + esc(preset.id) + '">' + esc(preset.name) + '</option>';
+      }).join("");
+    }
+
+    function renderRecommendations() {
+      el("recommendations").innerHTML = recommendations.map(function (item) {
+        return '<div class="recommendation">'
+          + '<div><div class="recommendation-title">' + esc(item.title) + '</div>'
+          + '<div class="recommendation-desc">' + esc(item.desc) + '</div></div>'
+          + '<button class="secondary apply-recommendation" type="button" data-id="' + esc(item.id) + '">套用</button>'
+          + '</div>';
       }).join("");
     }
 
@@ -2085,7 +2989,8 @@ function renderUiHtml() {
         codexEffort: el("codexEffort").value,
         task: el("task").value,
         dryRun: el("dryRun").checked,
-        skipReview: el("skipReview").checked
+        skipReview: el("skipReview").checked,
+        agentFallback: el("agentFallback").checked
       };
     }
 
@@ -2103,6 +3008,7 @@ function renderUiHtml() {
       el("task").value = config.task || "";
       el("dryRun").checked = Boolean(config.dryRun);
       el("skipReview").checked = Boolean(config.skipReview);
+      el("agentFallback").checked = config.agentFallback !== false;
     }
 
     function applySelectedPreset() {
@@ -2130,6 +3036,7 @@ function renderUiHtml() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload)
       }).then(function (r) { return r.json(); });
+      clearApiCache("/api/presets");
       await loadPresets();
       el("presetSelect").value = data.preset.id;
     }
@@ -2137,10 +3044,25 @@ function renderUiHtml() {
     async function deleteSelectedPreset() {
       var id = el("presetSelect").value;
       if (!id) return;
-      if (!confirm("Delete selected preset?")) return;
+      if (!confirm("删除选中的预设？")) return;
       await fetch("/api/presets/" + encodeURIComponent(id), { method: "DELETE" }).then(function (r) { return r.json(); });
+      clearApiCache("/api/presets");
       el("presetName").value = "";
       await loadPresets();
+    }
+
+    function applyRecommendation(id) {
+      var item = recommendations.find(function (entry) { return entry.id === id; });
+      if (!item) return;
+      el("workflow").value = item.workflow;
+      el("lead").value = item.lead;
+      el("reviewer").value = item.reviewer;
+      el("rounds").value = item.rounds;
+      if (item.task) el("task").value = item.task;
+      if (item.title) el("presetName").value = item.title;
+      if ("dryRun" in item) el("dryRun").checked = Boolean(item.dryRun);
+      if ("skipReview" in item) el("skipReview").checked = Boolean(item.skipReview);
+      el("agentFallback").checked = item.agentFallback !== false;
     }
 
     function updateRoundsDefault() {
@@ -2160,13 +3082,13 @@ function renderUiHtml() {
             + '" data-file="' + encodeURIComponent(file.name) + '">' + esc(file.name) + '</button>';
         }).join("");
         var statusClass = run.dryRun ? 'dry-run' : 'complete';
-        var statusLabel = run.dryRun ? 'dry-run' : 'run';
+        var statusLabel = run.dryRun ? statusText('dry-run') : statusText('run');
         var chips = [
           '<span class="meta-chip">' + esc(run.workflow || '-') + '</span>',
-          '<span class="meta-chip">lead: ' + esc(run.lead || '-') + '</span>',
-          '<span class="meta-chip">reviewer: ' + esc(run.reviewer || '-') + '</span>',
-          (run.claudeEffort || run.codexEffort) ? '<span class="meta-chip">effort: ' + esc(run.claudeEffort || 'default') + '/' + esc(run.codexEffort || 'default') + '</span>' : '',
-          (run.claudeModel || run.codexModel) ? '<span class="meta-chip">models: ' + esc(run.claudeModel || 'default') + '/' + esc(run.codexModel || 'default') + '</span>' : '',
+          '<span class="meta-chip">主实现: ' + esc(run.lead || '-') + '</span>',
+          '<span class="meta-chip">复审: ' + esc(run.reviewer || '-') + '</span>',
+          (run.claudeEffort || run.codexEffort) ? '<span class="meta-chip">强度: ' + esc(run.claudeEffort || '默认') + '/' + esc(run.codexEffort || '默认') + '</span>' : '',
+          (run.claudeModel || run.codexModel) ? '<span class="meta-chip">模型: ' + esc(run.claudeModel || '默认') + '/' + esc(run.codexModel || '默认') + '</span>' : '',
           run.modifiedAt ? '<span class="meta-chip">' + esc(run.modifiedAt) + '</span>' : ''
         ].join('');
         return '<div class="run">'
@@ -2181,35 +3103,37 @@ function renderUiHtml() {
 
     async function loadRuns(options) {
       var reset = !options || options.reset !== false;
+      var force = Boolean(options && options.force);
       if (runsLoading) return;
       runsLoading = true;
 
       if (reset) {
         runOffset = 0;
         runsHasMore = true;
-        el("runs").innerHTML = '<div class="runs-loading">Loading runs...</div>';
+        el("runs").innerHTML = '<div class="runs-loading">正在读取运行记录...</div>';
       }
       if (!runsHasMore && !reset) {
         runsLoading = false;
         return;
       }
 
-      var data = await fetch("/api/runs?offset=" + runOffset + "&limit=" + runPageSize).then(function (r) { return r.json(); });
+      var url = "/api/runs?offset=" + runOffset + "&limit=" + runPageSize;
+      var data = await cachedJson(url, 5000, force);
       var runs = data.runs || [];
       runsHasMore = Boolean(data.hasMore);
       runOffset = data.nextOffset || runOffset + runs.length;
 
       if (reset && !runs.length) {
-        el("runs").innerHTML = '<div class="empty">No runs yet — start a job above</div>';
+        el("runs").innerHTML = '<div class="empty">暂无运行记录，开始任务后会显示在这里</div>';
         runsLoading = false;
         return;
       }
 
       var html = runs.map(renderRun).join("");
       if (runsHasMore) {
-        html += '<div class="runs-loading">Scroll for more...</div>';
+        html += '<div class="runs-loading">继续滚动加载更多...</div>';
       } else if (runOffset > 0) {
-        html += '<div class="runs-loading">End of history</div>';
+        html += '<div class="runs-loading">已到历史末尾</div>';
       }
 
       if (reset) {
@@ -2228,9 +3152,9 @@ function renderUiHtml() {
       var payload = currentConfig();
       payload.task = task;
       el("start").disabled = true;
-      el("start").textContent = "Running…";
+      el("start").textContent = "运行中...";
       el("log").textContent = "";
-      el("jobStatus").textContent = "starting";
+      el("jobStatus").textContent = statusText("starting");
       el("jobStatus").className = "status running";
       var job = await fetch("/api/run", {
         method: "POST",
@@ -2245,21 +3169,28 @@ function renderUiHtml() {
       if (!activeJob) return;
       var job = await fetch("/api/jobs/" + activeJob).then(function (r) { return r.json(); });
       var status = job.status || "unknown";
-      el("jobStatus").textContent = status;
-      el("jobStatus").className = "status " + status;
+      el("jobStatus").textContent = statusText(status);
+      el("jobStatus").className = "status " + statusClass(status);
       el("log").textContent = job.log || "";
       el("log").scrollTop = el("log").scrollHeight;
       if (job.status === "running") {
         setTimeout(pollJob, 900);
       } else {
         el("start").disabled = false;
-        el("start").innerHTML = "&#9654; Start";
-        loadRuns();
+        el("start").innerHTML = "&#9654; 开始";
+        clearApiCache("/api/runs");
+        loadRuns({ reset: true, force: true });
       }
     }
 
     async function openArtifact(run, file) {
-      var text = await fetch("/api/runs/" + run + "/files/" + file).then(function (r) { return r.text(); });
+      var key = run + "/" + file;
+      var text = artifactCache.get(key);
+      if (!text) {
+        text = await fetch("/api/runs/" + run + "/files/" + file).then(function (r) { return r.text(); });
+        artifactCache.set(key, text);
+        scheduleCacheStatsRefresh();
+      }
       el("artifactText").textContent = text;
       el("artifactName").textContent = decodeURIComponent(file);
       el("artifact").style.display = "block";
@@ -2271,10 +3202,12 @@ function renderUiHtml() {
     }
 
     async function clearRuns() {
-      if (!confirm("Clear all run history under .multi-agent/runs?")) return;
+      if (!confirm("清空 .multi-agent/runs 下的运行历史？")) return;
       await fetch("/api/runs", { method: "DELETE" }).then(function (r) { return r.json(); });
+      clearApiCache("/api/runs");
+      artifactCache.clear();
       closeArtifact();
-      loadRuns({ reset: true });
+      loadRuns({ reset: true, force: true });
     }
 
     function maybeLoadMoreRuns() {
@@ -2289,9 +3222,16 @@ function renderUiHtml() {
       if (event.target.matches(".file")) {
         openArtifact(event.target.dataset.run, event.target.dataset.file);
       }
+      if (event.target.matches(".apply-recommendation")) {
+        applyRecommendation(event.target.dataset.id);
+      }
     });
     el("start").addEventListener("click", startJob);
-    el("refresh").addEventListener("click", function () { loadRuns({ reset: true }); });
+    el("refresh").addEventListener("click", function () {
+      clearApiCache("/api/runs");
+      loadRuns({ reset: true, force: true });
+    });
+    el("refreshCache").addEventListener("click", loadCacheStats);
     el("clearRuns").addEventListener("click", clearRuns);
     el("runs").addEventListener("scroll", maybeLoadMoreRuns);
     el("presetSelect").addEventListener("change", applySelectedPreset);
@@ -2301,15 +3241,19 @@ function renderUiHtml() {
     el("artifactClose").addEventListener("click", closeArtifact);
     el("workspace").textContent = window.location.host;
 
+    renderRecommendations();
     loadModes();
     loadPresets();
     loadRuns();
+    loadCacheStats();
   </script>
 </body>
 </html>`;
+  READ_CACHE.uiHtml.set("index", html, { version: CACHE_VERSION });
+  return html;
 }
 
-function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = false }) {
+function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = false, completionFile = "" }) {
   return new Promise((resolveProcess, reject) => {
     const spawnSpec = resolveSpawnSpec(command, args);
     const child = spawn(spawnSpec.command, spawnSpec.args, {
@@ -2322,12 +3266,71 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
     let stdout = "";
     let stderr = "";
     let finished = false;
+    let artifactSize = -1;
+    let artifactMtimeMs = -1;
+    let artifactChangedAt = 0;
+
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (artifactTimer) clearInterval(artifactTimer);
+      resolveProcess(result);
+    };
+
+    const fail = (error) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (artifactTimer) clearInterval(artifactTimer);
+      reject(error);
+    };
 
     const timer = setTimeout(() => {
       if (finished) return;
       child.kill("SIGTERM");
-      reject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s: ${formatCommand(command, args)}`));
+      const timeoutMessage = `Command timed out after ${Math.round(timeoutMs / 1000)}s: ${formatCommand(command, args)}`;
+      if (allowFailure) {
+        finish({
+          code: 124,
+          stdout,
+          stderr: [stderr.trim(), timeoutMessage].filter(Boolean).join("\n")
+        });
+        return;
+      }
+      fail(new Error(timeoutMessage));
     }, timeoutMs);
+
+    const artifactTimer = completionFile
+      ? setInterval(() => {
+        if (finished || !existsSync(completionFile)) return;
+        let stats;
+        try {
+          stats = statSync(completionFile);
+        } catch {
+          return;
+        }
+        if (!stats.isFile() || stats.size <= 0) return;
+        const changed = stats.size !== artifactSize || stats.mtimeMs !== artifactMtimeMs;
+        if (changed) {
+          artifactSize = stats.size;
+          artifactMtimeMs = stats.mtimeMs;
+          artifactChangedAt = Date.now();
+          return;
+        }
+        if (artifactChangedAt > 0 && Date.now() - artifactChangedAt >= 5000) {
+          child.kill("SIGTERM");
+          finish({
+            code: 0,
+            stdout,
+            stderr: [
+              stderr.trim(),
+              `Process completed after stable artifact was written: ${completionFile}`
+            ].filter(Boolean).join("\n")
+          });
+        }
+      }, 1000)
+      : null;
 
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
@@ -2338,28 +3341,21 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
     });
 
     child.on("error", (error) => {
-      clearTimeout(timer);
-      finished = true;
+      if (finished) return;
       if (allowFailure) {
-        resolveProcess({ code: 127, stdout, stderr: stderr || error.message });
+        finish({ code: 127, stdout, stderr: stderr || error.message });
       } else {
-        reject(error);
+        fail(error);
       }
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
-      finished = true;
+      if (finished) return;
       if (!allowFailure && code !== 0) {
-        const message = [
-          `Command failed with exit code ${code}: ${formatCommand(command, args)}`,
-          stderr.trim() ? `stderr:\n${stderr.trim()}` : "",
-          stdout.trim() ? `stdout:\n${stdout.trim()}` : ""
-        ].filter(Boolean).join("\n\n");
-        reject(new Error(message));
+        fail(new Error(formatProcessFailure(command, args, { code, stdout, stderr })));
         return;
       }
-      resolveProcess({ code, stdout, stderr });
+      finish({ code, stdout, stderr });
     });
 
     if (input) {
@@ -2369,17 +3365,72 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
   });
 }
 
+function formatProcessFailure(command, args, result) {
+  return [
+    `Command failed with exit code ${result.code}: ${formatCommand(command, args)}`,
+    result.stderr?.trim() ? `stderr:\n${result.stderr.trim()}` : "",
+    result.stdout?.trim() ? `stdout:\n${result.stdout.trim()}` : ""
+  ].filter(Boolean).join("\n\n");
+}
+
 function resolveSpawnSpec(command, args) {
   if (process.platform !== "win32") {
     return { command, args, shell: false };
   }
 
-  if (command === "claude" || command === "codex") {
-    const commandLine = [`${command}.cmd`, ...args].map(quoteForCmd).join(" ");
+  if (command === "codex") {
+    const codexExecutable = resolveWindowsCodexExecutable();
+    if (codexExecutable) {
+      return { command: codexExecutable, args, shell: false };
+    }
+    const commandLine = [command, ...args].map(quoteForCmd).join(" ");
+    return { command: commandLine, args: [], shell: true };
+  }
+
+  if (command === "claude") {
+    const commandLine = [command, ...args].map(quoteForCmd).join(" ");
     return { command: commandLine, args: [], shell: true };
   }
 
   return { command, args, shell: false };
+}
+
+function resolveWindowsCodexExecutable() {
+  const override = resolveWindowsExecutableOverride("CC_TEAM_CODEX_BIN")
+    || resolveWindowsExecutableOverride("CODEX_BIN")
+    || resolveWindowsExecutableOverride("CODEX_PATH");
+  if (override) return override;
+
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const root = localAppData ? join(localAppData, "OpenAI", "Codex", "bin") : "";
+  if (!root || !existsSync(root)) return "";
+
+  const candidates = readdirSync(root)
+    .map((name) => join(root, name, "codex.exe"))
+    .filter((file) => {
+      try {
+        return existsSync(file) && statSync(file).isFile();
+      } catch {
+        return false;
+      }
+    })
+    .map((file) => ({ file, mtimeMs: statSync(file).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.file || "";
+}
+
+function resolveWindowsExecutableOverride(name) {
+  const value = String(process.env[name] || "").trim();
+  if (!value) return "";
+  const candidate = resolve(value);
+  if (!existsSync(candidate)) return "";
+  const stats = statSync(candidate);
+  if (stats.isFile()) return candidate;
+  if (stats.isDirectory()) {
+    const nested = join(candidate, "codex.exe");
+    if (existsSync(nested) && statSync(nested).isFile()) return nested;
+  }
+  return "";
 }
 
 function quoteForCmd(value) {
@@ -2461,7 +3512,7 @@ cc-team: Claude CLI + Codex CLI local multi-agent orchestrator
 
 Usage:
   cc-team doctor [--workspace <path>]
-  cc-team probe [--workspace <path>] [--claude-model <model>] [--codex-model <model>]
+  cc-team probe [--workspace <path>] [--claude-model <model>] [--codex-model <model>] [--codex-provider <name>]
   cc-team modes
   cc-team plan [options] "<task>"
   cc-team implement [options] "<task>"
@@ -2487,6 +3538,7 @@ Options:
   --rounds <n>             Number of coordination rounds for multi-round workflows
   --claude-model <model>   Claude model override, or CC_TEAM_CLAUDE_MODEL
   --codex-model <model>    Codex model override, or CC_TEAM_CODEX_MODEL
+  --codex-provider <name>  Codex model_provider override, or CC_TEAM_CODEX_PROVIDER
   --claude-effort <level>  Claude effort: low, medium, high, xhigh, max
   --codex-effort <level>   Codex effort: minimal, low, medium, high, xhigh
   --effort <level>         Compatibility alias applied to both agents when valid
@@ -2494,6 +3546,7 @@ Options:
   --task-file <file>       Read the task from a file
   --dry-run                Write prompts and command files without invoking agents
   --skip-review            Skip review after implementation
+  --skip-codex             Skip Codex branches and write trace artifacts
   --timeout-min <n>        Per-agent timeout in minutes, defaults to 30
   --host <host>            UI host, defaults to 127.0.0.1
   --port <n>               UI port, defaults to 4768
