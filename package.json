@@ -1,0 +1,21 @@
+{
+  "name": "claude-codex-team",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A lightweight local orchestrator for Claude Code CLI and Codex CLI collaboration.",
+  "bin": {
+    "cc-team": "./bin/cc-team.mjs"
+  },
+  "scripts": {
+    "doctor": "node ./bin/cc-team.mjs doctor",
+    "probe": "node ./bin/cc-team.mjs probe",
+    "demo": "node ./bin/cc-team.mjs plan --dry-run \"Add a tiny health check endpoint\"",
+    "modes": "node ./bin/cc-team.mjs modes",
+    "ui": "node ./bin/cc-team.mjs ui",
+    "test": "node ./bin/cc-team.mjs doctor && node ./bin/cc-team.mjs plan --dry-run \"Smoke test the multi-agent workflow\""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
