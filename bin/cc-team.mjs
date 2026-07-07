@@ -2,12 +2,15 @@
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 
 const AGENTS = new Set(["claude", "codex"]);
+const CLAUDE_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
+const CODEX_EFFORTS = new Set(["", "minimal", "low", "medium", "high", "xhigh"]);
 const DEFAULT_TIMEOUT_MIN = 30;
+const DEFAULT_RUN_PAGE_SIZE = 12;
 const DEFAULT_UI_PORT = 4768;
 
 const WORKFLOWS = {
@@ -114,6 +117,9 @@ function parseOptions(args) {
     rounds: undefined,
     claudeModel: process.env.CC_TEAM_CLAUDE_MODEL || "",
     codexModel: process.env.CC_TEAM_CODEX_MODEL || "",
+    effort: process.env.CC_TEAM_EFFORT || "",
+    claudeEffort: process.env.CC_TEAM_CLAUDE_EFFORT || "",
+    codexEffort: process.env.CC_TEAM_CODEX_EFFORT || "",
     host: "127.0.0.1",
     port: DEFAULT_UI_PORT
   };
@@ -169,6 +175,16 @@ function parseOptions(args) {
       case "codex-model":
         options.codexModel = nextValue();
         break;
+      case "effort":
+      case "reasoning-effort":
+        options.effort = nextValue();
+        break;
+      case "claude-effort":
+        options.claudeEffort = nextValue();
+        break;
+      case "codex-effort":
+        options.codexEffort = nextValue();
+        break;
       case "host":
         options.host = nextValue();
         break;
@@ -190,9 +206,22 @@ function parseOptions(args) {
   }
 
   options.workspace = resolve(options.workspace);
+  if (options.effort) {
+    if (!options.claudeEffort && CLAUDE_EFFORTS.has(options.effort)) {
+      options.claudeEffort = options.effort;
+    }
+    if (!options.codexEffort && CODEX_EFFORTS.has(options.effort)) {
+      options.codexEffort = options.effort;
+    }
+    if (!CLAUDE_EFFORTS.has(options.effort) && !CODEX_EFFORTS.has(options.effort)) {
+      throw new Error("effort must be accepted by at least one agent");
+    }
+  }
   validateAgent("lead", options.lead);
   if (options.reviewer) validateAgent("reviewer", options.reviewer);
   validateWorkflow(options.workflow);
+  validateClaudeEffort(options.claudeEffort);
+  validateCodexEffort(options.codexEffort);
   if (!Number.isFinite(options.timeoutMin) || options.timeoutMin <= 0) {
     throw new Error("--timeout-min must be a positive number");
   }
@@ -354,8 +383,33 @@ async function commandUi(options) {
         return;
       }
 
+      if (request.method === "GET" && url.pathname === "/api/presets") {
+        sendJson(response, loadPresets(workspace));
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/api/presets") {
+        const body = await readJsonBody(request);
+        sendJson(response, savePreset(workspace, body));
+        return;
+      }
+
+      const presetMatch = url.pathname.match(/^\/api\/presets\/([^/]+)$/);
+      if (request.method === "DELETE" && presetMatch) {
+        sendJson(response, deletePreset(workspace, presetMatch[1]));
+        return;
+      }
+
       if (request.method === "GET" && url.pathname === "/api/runs") {
-        sendJson(response, listRuns(workspace));
+        const offset = Number(url.searchParams.get("offset") || 0);
+        const limit = Number(url.searchParams.get("limit") || DEFAULT_RUN_PAGE_SIZE);
+        sendJson(response, listRuns(workspace, { offset, limit }));
+        return;
+      }
+
+      if (request.method === "DELETE" && url.pathname === "/api/runs") {
+        const result = clearRunHistory(workspace);
+        sendJson(response, result);
         return;
       }
 
@@ -705,6 +759,7 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
   if (agent === "codex") {
     const sandbox = mode === "implement" ? "workspace-write" : "read-only";
     const modelArgs = options.codexModel ? ["-m", options.codexModel] : [];
+    const effortArgs = options.codexEffort ? ["-c", `model_reasoning_effort=${options.codexEffort}`] : [];
     return {
       command: "codex",
       args: [
@@ -712,6 +767,7 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
         "never",
         "exec",
         ...modelArgs,
+        ...effortArgs,
         "-C",
         workspace,
         "-s",
@@ -728,11 +784,13 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
 
   const permissionMode = mode === "implement" ? "acceptEdits" : "plan";
   const modelArgs = options.claudeModel ? ["--model", options.claudeModel] : [];
+  const effortArgs = options.claudeEffort ? ["--effort", options.claudeEffort] : [];
   return {
     command: "claude",
     args: [
       "-p",
       ...modelArgs,
+      ...effortArgs,
       "--input-format",
       "text",
       "--output-format",
@@ -939,6 +997,9 @@ function writeRunManifest(context, options) {
     reviewer: getReviewer(options),
     claudeModel: options.claudeModel || "",
     codexModel: options.codexModel || "",
+    effort: options.effort || "",
+    claudeEffort: options.claudeEffort || "",
+    codexEffort: options.codexEffort || "",
     dryRun: Boolean(options.dryRun),
     skipReview: Boolean(options.skipReview),
     timeoutMin: options.timeoutMin,
@@ -1063,6 +1124,77 @@ function readLatestMatching(runDir, pattern) {
   return readFileSync(join(runDir, candidates[candidates.length - 1]), "utf8").trim();
 }
 
+function loadPresets(workspace) {
+  const file = getPresetsFile(workspace);
+  if (!existsSync(file)) return { presets: [] };
+
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    const presets = Array.isArray(parsed.presets) ? parsed.presets : [];
+    return { presets };
+  } catch {
+    return { presets: [] };
+  }
+}
+
+function savePreset(workspace, body) {
+  const name = String(body.name || "").trim();
+  if (!name) throw new Error("Preset name is required");
+
+  const current = loadPresets(workspace);
+  const id = sanitizePresetId(body.id || name);
+  const preset = {
+    id,
+    name,
+    updatedAt: new Date().toISOString(),
+    config: sanitizePresetConfig(body.config || {})
+  };
+  const presets = current.presets.filter((item) => item.id !== id);
+  presets.unshift(preset);
+  writePresetsFile(workspace, { presets });
+  return { ok: true, preset, presets };
+}
+
+function deletePreset(workspace, rawId) {
+  const id = sanitizePresetId(decodeURIComponent(rawId));
+  const current = loadPresets(workspace);
+  const presets = current.presets.filter((item) => item.id !== id);
+  writePresetsFile(workspace, { presets });
+  return { ok: true, presets };
+}
+
+function sanitizePresetConfig(config) {
+  return {
+    workflow: String(config.workflow || "pair"),
+    lead: String(config.lead || "claude"),
+    reviewer: String(config.reviewer || "codex"),
+    rounds: Number(config.rounds || 1),
+    timeoutMin: Number(config.timeoutMin || DEFAULT_TIMEOUT_MIN),
+    claudeModel: String(config.claudeModel || ""),
+    codexModel: String(config.codexModel || ""),
+    claudeEffort: String(config.claudeEffort || ""),
+    codexEffort: String(config.codexEffort || ""),
+    task: String(config.task || ""),
+    dryRun: Boolean(config.dryRun),
+    skipReview: Boolean(config.skipReview)
+  };
+}
+
+function writePresetsFile(workspace, data) {
+  const file = getPresetsFile(workspace);
+  mkdirSync(resolve(workspace, ".multi-agent"), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+}
+
+function getPresetsFile(workspace) {
+  return resolve(workspace, ".multi-agent", "presets.json");
+}
+
+function sanitizePresetId(value) {
+  const id = slug(String(value || ""));
+  return id || `preset-${Date.now().toString(36)}`;
+}
+
 function startUiJob(body, { workspace, script, jobs }) {
   const task = String(body.task || "").trim();
   if (!task) throw new Error("Task is required");
@@ -1074,10 +1206,15 @@ function startUiJob(body, { workspace, script, jobs }) {
   const rounds = body.rounds ? Number(body.rounds) : undefined;
   const claudeModel = String(body.claudeModel || "").trim();
   const codexModel = String(body.codexModel || "").trim();
+  const legacyEffort = String(body.effort || "").trim();
+  const claudeEffort = String(body.claudeEffort || (CLAUDE_EFFORTS.has(legacyEffort) ? legacyEffort : "")).trim();
+  const codexEffort = String(body.codexEffort || (CODEX_EFFORTS.has(legacyEffort) ? legacyEffort : "")).trim();
 
   validateWorkflow(workflow);
   validateAgent("lead", lead);
   validateAgent("reviewer", reviewer);
+  validateClaudeEffort(claudeEffort);
+  validateCodexEffort(codexEffort);
 
   const args = [
     script,
@@ -1103,6 +1240,12 @@ function startUiJob(body, { workspace, script, jobs }) {
   if (codexModel) {
     args.push("--codex-model", codexModel);
   }
+  if (claudeEffort) {
+    args.push("--claude-effort", claudeEffort);
+  }
+  if (codexEffort) {
+    args.push("--codex-effort", codexEffort);
+  }
   if (body.dryRun) {
     args.push("--dry-run");
   }
@@ -1124,6 +1267,8 @@ function startUiJob(body, { workspace, script, jobs }) {
     reviewer,
     claudeModel,
     codexModel,
+    claudeEffort,
+    codexEffort,
     task,
     command: formatCommand(process.execPath, args),
     log: ""
@@ -1157,11 +1302,13 @@ function startUiJob(body, { workspace, script, jobs }) {
   return job;
 }
 
-function listRuns(workspace) {
-  const root = join(workspace, ".multi-agent", "runs");
-  if (!existsSync(root)) return [];
+function listRuns(workspace, { offset = 0, limit = DEFAULT_RUN_PAGE_SIZE } = {}) {
+  const root = getRunsRoot(workspace);
+  if (!existsSync(root)) {
+    return { runs: [], total: 0, offset: 0, limit, nextOffset: 0, hasMore: false };
+  }
 
-  return readdirSync(root)
+  const allRuns = readdirSync(root)
     .map((name) => {
       const runDir = join(root, name);
       if (!statSync(runDir).isDirectory()) return null;
@@ -1188,12 +1335,51 @@ function listRuns(workspace) {
         reviewer: manifest.reviewer || "",
         claudeModel: manifest.claudeModel || "",
         codexModel: manifest.codexModel || "",
+        effort: manifest.effort || "",
+        claudeEffort: manifest.claudeEffort || manifest.effort || "",
+        codexEffort: manifest.codexEffort || manifest.effort || "",
         dryRun: Boolean(manifest.dryRun),
         files
       };
     })
     .filter(Boolean)
     .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+
+  const safeOffset = Math.max(0, Number.isFinite(offset) ? offset : 0);
+  const safeLimit = Math.min(50, Math.max(1, Number.isFinite(limit) ? limit : DEFAULT_RUN_PAGE_SIZE));
+  const runs = allRuns.slice(safeOffset, safeOffset + safeLimit);
+  const nextOffset = safeOffset + runs.length;
+
+  return {
+    runs,
+    total: allRuns.length,
+    offset: safeOffset,
+    limit: safeLimit,
+    nextOffset,
+    hasMore: nextOffset < allRuns.length
+  };
+}
+
+function clearRunHistory(workspace) {
+  const root = getRunsRoot(workspace);
+  assertRunsRootIsSafe(workspace, root);
+  const removed = existsSync(root) ? readdirSync(root).length : 0;
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(root, { recursive: true });
+  return { ok: true, removed };
+}
+
+function getRunsRoot(workspace) {
+  return resolve(workspace, ".multi-agent", "runs");
+}
+
+function assertRunsRootIsSafe(workspace, root) {
+  const safeWorkspace = resolve(workspace);
+  const safeRoot = resolve(root);
+  const expected = resolve(safeWorkspace, ".multi-agent", "runs");
+  if (safeRoot !== expected || !safeRoot.startsWith(`${safeWorkspace}\\`) && !safeRoot.startsWith(`${safeWorkspace}/`)) {
+    throw new Error(`Refusing to clear unexpected runs path: ${safeRoot}`);
+  }
 }
 
 function readRunArtifact(workspace, runName, fileName) {
@@ -1448,6 +1634,7 @@ function renderUiHtml() {
     .checks input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
     /* ── Buttons ── */
     .actions { display: flex; gap: 10px; align-items: center; }
+    .panel-actions { display: flex; gap: 8px; align-items: center; }
     button {
       display: inline-flex;
       align-items: center;
@@ -1472,6 +1659,16 @@ function renderUiHtml() {
       border-color: var(--border);
     }
     button.secondary:hover { border-color: var(--border-hover); color: var(--ink); }
+    button.danger {
+      background: var(--bad-bg);
+      color: var(--bad);
+      border-color: rgba(248,81,73,0.25);
+      padding: 6px 10px;
+    }
+    button.danger:hover {
+      border-color: rgba(248,81,73,0.55);
+      background: rgba(248,81,73,0.18);
+    }
     button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
     /* ── Workflow table ── */
     .mode-table {
@@ -1524,7 +1721,19 @@ function renderUiHtml() {
       font-style: italic;
     }
     /* ── Runs list ── */
-    .runs { display: grid; }
+    .runs {
+      display: grid;
+      max-height: min(58vh, 640px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .runs-loading {
+      padding: 12px 16px;
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+      border-top: 1px solid var(--border);
+    }
     .run {
       display: grid;
       grid-template-columns: 1fr auto;
@@ -1716,6 +1925,20 @@ function renderUiHtml() {
           <span class="workspace">local orchestrator</span>
         </div>
         <div class="form">
+          <label>Preset
+            <select id="presetSelect">
+              <option value="">Manual config</option>
+            </select>
+          </label>
+          <div class="grid">
+            <label>Preset name
+              <input id="presetName" placeholder="e.g. Sonnet high review">
+            </label>
+            <div class="actions" style="align-items:end">
+              <button class="secondary" id="savePreset" type="button">Save</button>
+              <button class="danger" id="deletePreset" type="button">Delete</button>
+            </div>
+          </div>
           <label>Workflow
             <select id="workflow"></select>
           </label>
@@ -1749,6 +1972,26 @@ function renderUiHtml() {
               <input id="codexModel" placeholder="default">
             </label>
           </div>
+          <label>Reasoning effort
+            <div class="grid">
+              <select id="claudeEffort" title="Claude effort">
+                <option value="">Claude default</option>
+                <option value="low">Claude low</option>
+                <option value="medium">Claude medium</option>
+                <option value="high">Claude high</option>
+                <option value="xhigh">Claude xhigh</option>
+                <option value="max">Claude max</option>
+              </select>
+              <select id="codexEffort" title="Codex effort">
+                <option value="">Codex default</option>
+                <option value="minimal">Codex minimal</option>
+                <option value="low">Codex low</option>
+                <option value="medium">Codex medium</option>
+                <option value="high">Codex high</option>
+                <option value="xhigh">Codex xhigh</option>
+              </select>
+            </div>
+          </label>
           <label>Prompt
             <textarea id="task" placeholder="描述你要让 Claude + Codex 协作完成的本地项目任务…"></textarea>
           </label>
@@ -1778,7 +2021,10 @@ function renderUiHtml() {
       <section>
         <div class="panel-head">
           <h2>Run History</h2>
-          <span class="workspace">.multi-agent/runs</span>
+          <div class="panel-actions">
+            <span class="workspace">.multi-agent/runs</span>
+            <button class="danger" id="clearRuns" type="button">Clear</button>
+          </div>
         </div>
         <div class="runs" id="runs"><div class="empty">No runs yet</div></div>
         <div class="artifact" id="artifact">
@@ -1794,6 +2040,11 @@ function renderUiHtml() {
   <script>
     var activeJob = null;
     var modes = [];
+    var presets = [];
+    var runOffset = 0;
+    var runsHasMore = true;
+    var runsLoading = false;
+    var runPageSize = 12;
 
     function el(id) { return document.getElementById(id); }
     function esc(str) {
@@ -1813,6 +2064,85 @@ function renderUiHtml() {
       updateRoundsDefault();
     }
 
+    async function loadPresets() {
+      var data = await fetch("/api/presets").then(function (r) { return r.json(); });
+      presets = data.presets || [];
+      el("presetSelect").innerHTML = '<option value="">Manual config</option>' + presets.map(function (preset) {
+        return '<option value="' + esc(preset.id) + '">' + esc(preset.name) + '</option>';
+      }).join("");
+    }
+
+    function currentConfig() {
+      return {
+        workflow: el("workflow").value,
+        lead: el("lead").value,
+        reviewer: el("reviewer").value,
+        rounds: Number(el("rounds").value || 1),
+        timeoutMin: Number(el("timeoutMin").value || 30),
+        claudeModel: el("claudeModel").value,
+        codexModel: el("codexModel").value,
+        claudeEffort: el("claudeEffort").value,
+        codexEffort: el("codexEffort").value,
+        task: el("task").value,
+        dryRun: el("dryRun").checked,
+        skipReview: el("skipReview").checked
+      };
+    }
+
+    function applyConfig(config) {
+      if (!config) return;
+      el("workflow").value = config.workflow || "pair";
+      el("lead").value = config.lead || "claude";
+      el("reviewer").value = config.reviewer || "codex";
+      el("rounds").value = config.rounds || 1;
+      el("timeoutMin").value = config.timeoutMin || 30;
+      el("claudeModel").value = config.claudeModel || "";
+      el("codexModel").value = config.codexModel || "";
+      el("claudeEffort").value = config.claudeEffort || "";
+      el("codexEffort").value = config.codexEffort || "";
+      el("task").value = config.task || "";
+      el("dryRun").checked = Boolean(config.dryRun);
+      el("skipReview").checked = Boolean(config.skipReview);
+    }
+
+    function applySelectedPreset() {
+      var id = el("presetSelect").value;
+      var preset = presets.find(function (item) { return item.id === id; });
+      if (!preset) {
+        el("presetName").value = "";
+        return;
+      }
+      el("presetName").value = preset.name;
+      applyConfig(preset.config);
+    }
+
+    async function saveCurrentPreset() {
+      var name = el("presetName").value.trim();
+      if (!name) { el("presetName").focus(); return; }
+      var selectedId = el("presetSelect").value;
+      var payload = {
+        id: selectedId || undefined,
+        name: name,
+        config: currentConfig()
+      };
+      var data = await fetch("/api/presets", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); });
+      await loadPresets();
+      el("presetSelect").value = data.preset.id;
+    }
+
+    async function deleteSelectedPreset() {
+      var id = el("presetSelect").value;
+      if (!id) return;
+      if (!confirm("Delete selected preset?")) return;
+      await fetch("/api/presets/" + encodeURIComponent(id), { method: "DELETE" }).then(function (r) { return r.json(); });
+      el("presetName").value = "";
+      await loadPresets();
+    }
+
     function updateRoundsDefault() {
       var selected = modes.find(function (mode) { return mode.id === el("workflow").value; });
       if (selected) el("rounds").value = selected.defaultRounds || 1;
@@ -1822,13 +2152,7 @@ function renderUiHtml() {
       }
     }
 
-    async function loadRuns() {
-      var runs = await fetch("/api/runs").then(function (r) { return r.json(); });
-      if (!runs.length) {
-        el("runs").innerHTML = '<div class="empty">No runs yet — start a job above</div>';
-        return;
-      }
-      el("runs").innerHTML = runs.slice(0, 12).map(function (run) {
+    function renderRun(run) {
         var files = run.files.filter(function (file) {
           return /\.(md|txt|json)$/.test(file.name);
         }).slice(0, 10).map(function (file) {
@@ -1841,6 +2165,8 @@ function renderUiHtml() {
           '<span class="meta-chip">' + esc(run.workflow || '-') + '</span>',
           '<span class="meta-chip">lead: ' + esc(run.lead || '-') + '</span>',
           '<span class="meta-chip">reviewer: ' + esc(run.reviewer || '-') + '</span>',
+          (run.claudeEffort || run.codexEffort) ? '<span class="meta-chip">effort: ' + esc(run.claudeEffort || 'default') + '/' + esc(run.codexEffort || 'default') + '</span>' : '',
+          (run.claudeModel || run.codexModel) ? '<span class="meta-chip">models: ' + esc(run.claudeModel || 'default') + '/' + esc(run.codexModel || 'default') + '</span>' : '',
           run.modifiedAt ? '<span class="meta-chip">' + esc(run.modifiedAt) + '</span>' : ''
         ].join('');
         return '<div class="run">'
@@ -1851,24 +2177,56 @@ function renderUiHtml() {
           + '</div>'
           + '<span class="status ' + statusClass + '">' + statusLabel + '</span>'
           + '</div>';
-      }).join("");
+    }
+
+    async function loadRuns(options) {
+      var reset = !options || options.reset !== false;
+      if (runsLoading) return;
+      runsLoading = true;
+
+      if (reset) {
+        runOffset = 0;
+        runsHasMore = true;
+        el("runs").innerHTML = '<div class="runs-loading">Loading runs...</div>';
+      }
+      if (!runsHasMore && !reset) {
+        runsLoading = false;
+        return;
+      }
+
+      var data = await fetch("/api/runs?offset=" + runOffset + "&limit=" + runPageSize).then(function (r) { return r.json(); });
+      var runs = data.runs || [];
+      runsHasMore = Boolean(data.hasMore);
+      runOffset = data.nextOffset || runOffset + runs.length;
+
+      if (reset && !runs.length) {
+        el("runs").innerHTML = '<div class="empty">No runs yet — start a job above</div>';
+        runsLoading = false;
+        return;
+      }
+
+      var html = runs.map(renderRun).join("");
+      if (runsHasMore) {
+        html += '<div class="runs-loading">Scroll for more...</div>';
+      } else if (runOffset > 0) {
+        html += '<div class="runs-loading">End of history</div>';
+      }
+
+      if (reset) {
+        el("runs").innerHTML = html;
+      } else {
+        var loader = el("runs").querySelector(".runs-loading");
+        if (loader) loader.remove();
+        el("runs").insertAdjacentHTML("beforeend", html);
+      }
+      runsLoading = false;
     }
 
     async function startJob() {
       var task = el("task").value.trim();
       if (!task) { el("task").focus(); return; }
-      var payload = {
-        workflow: el("workflow").value,
-        lead: el("lead").value,
-        reviewer: el("reviewer").value,
-        rounds: Number(el("rounds").value || 1),
-        timeoutMin: Number(el("timeoutMin").value || 30),
-        claudeModel: el("claudeModel").value,
-        codexModel: el("codexModel").value,
-        task: task,
-        dryRun: el("dryRun").checked,
-        skipReview: el("skipReview").checked
-      };
+      var payload = currentConfig();
+      payload.task = task;
       el("start").disabled = true;
       el("start").textContent = "Running…";
       el("log").textContent = "";
@@ -1912,18 +2270,39 @@ function renderUiHtml() {
       el("artifactText").textContent = "";
     }
 
+    async function clearRuns() {
+      if (!confirm("Clear all run history under .multi-agent/runs?")) return;
+      await fetch("/api/runs", { method: "DELETE" }).then(function (r) { return r.json(); });
+      closeArtifact();
+      loadRuns({ reset: true });
+    }
+
+    function maybeLoadMoreRuns() {
+      var box = el("runs");
+      if (!runsHasMore || runsLoading) return;
+      if (box.scrollTop + box.clientHeight >= box.scrollHeight - 80) {
+        loadRuns({ reset: false });
+      }
+    }
+
     document.addEventListener("click", function (event) {
       if (event.target.matches(".file")) {
         openArtifact(event.target.dataset.run, event.target.dataset.file);
       }
     });
     el("start").addEventListener("click", startJob);
-    el("refresh").addEventListener("click", loadRuns);
+    el("refresh").addEventListener("click", function () { loadRuns({ reset: true }); });
+    el("clearRuns").addEventListener("click", clearRuns);
+    el("runs").addEventListener("scroll", maybeLoadMoreRuns);
+    el("presetSelect").addEventListener("change", applySelectedPreset);
+    el("savePreset").addEventListener("click", saveCurrentPreset);
+    el("deletePreset").addEventListener("click", deleteSelectedPreset);
     el("workflow").addEventListener("change", updateRoundsDefault);
     el("artifactClose").addEventListener("click", closeArtifact);
     el("workspace").textContent = window.location.host;
 
     loadModes();
+    loadPresets();
     loadRuns();
   </script>
 </body>
@@ -2027,6 +2406,18 @@ function validateWorkflow(workflow) {
   }
 }
 
+function validateClaudeEffort(effort) {
+  if (!CLAUDE_EFFORTS.has(effort)) {
+    throw new Error("claude effort must be one of: low, medium, high, xhigh, max");
+  }
+}
+
+function validateCodexEffort(effort) {
+  if (!CODEX_EFFORTS.has(effort)) {
+    throw new Error("codex effort must be one of: minimal, low, medium, high, xhigh");
+  }
+}
+
 function getWorkflowList() {
   return Object.entries(WORKFLOWS).map(([id, workflow]) => ({
     id,
@@ -2096,6 +2487,9 @@ Options:
   --rounds <n>             Number of coordination rounds for multi-round workflows
   --claude-model <model>   Claude model override, or CC_TEAM_CLAUDE_MODEL
   --codex-model <model>    Codex model override, or CC_TEAM_CODEX_MODEL
+  --claude-effort <level>  Claude effort: low, medium, high, xhigh, max
+  --codex-effort <level>   Codex effort: minimal, low, medium, high, xhigh
+  --effort <level>         Compatibility alias applied to both agents when valid
   --from <run-dir>         Reuse an existing run directory
   --task-file <file>       Read the task from a file
   --dry-run                Write prompts and command files without invoking agents

@@ -126,7 +126,7 @@ node .\bin\cc-team.mjs probe
 
 ```powershell
 node .\bin\cc-team.mjs probe --claude-model sonnet --codex-model gpt-5.5
-node .\bin\cc-team.mjs run --workflow pair --claude-model sonnet "实现任务"
+node .\bin\cc-team.mjs run --workflow pair --claude-model sonnet --claude-effort high --codex-effort xhigh "实现任务"
 ```
 
 也可以用环境变量设置默认值：
@@ -134,4 +134,29 @@ node .\bin\cc-team.mjs run --workflow pair --claude-model sonnet "实现任务"
 ```powershell
 $env:CC_TEAM_CLAUDE_MODEL = "sonnet"
 $env:CC_TEAM_CODEX_MODEL = "gpt-5.5"
+$env:CC_TEAM_CLAUDE_EFFORT = "high"
+$env:CC_TEAM_CODEX_EFFORT = "xhigh"
 ```
+
+Claude 和 Codex 的推理强度是分开的：
+
+```text
+Claude: low, medium, high, xhigh, max
+Codex:  minimal, low, medium, high, xhigh
+```
+
+`--claude-effort` 会传给 Claude 的原生 `--effort` 参数；`--codex-effort` 会通过 Codex 配置 `model_reasoning_effort` 传给 Codex。旧参数 `--effort` 仍然保留，会尽量应用到两个 agent 都接受的值。
+
+## Presets
+
+UI 的 Task 面板支持保存配置预设。预设包含 workflow、lead、reviewer、rounds、timeout、模型、两套 effort、dry-run、skip-review 和 prompt。
+
+预设文件位于：
+
+```text
+.multi-agent/presets.json
+```
+
+## Run History
+
+UI 的 Run History 面板现在固定高度显示，向下滚动会分页加载更多历史记录。点击 `Clear` 会清空当前 workspace 下的 `.multi-agent/runs`，不会删除项目代码或 `.multi-agent/README.md`。

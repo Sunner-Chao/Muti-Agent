@@ -90,6 +90,9 @@ help        显示帮助
 --rounds <n>            ensemble 等多轮模式的轮数
 --claude-model <model>  指定 Claude 模型，也可用 CC_TEAM_CLAUDE_MODEL
 --codex-model <model>   指定 Codex 模型，也可用 CC_TEAM_CODEX_MODEL
+--claude-effort <level> Claude 推理强度：low/medium/high/xhigh/max，也可用 CC_TEAM_CLAUDE_EFFORT
+--codex-effort <level>  Codex 推理强度：minimal/low/medium/high/xhigh，也可用 CC_TEAM_CODEX_EFFORT
+--effort <level>        兼容旧参数，会尽量应用到两个 agent
 --from <run-dir>        复用已有 run 目录
 --task-file <file>      从文件读取任务
 --dry-run               只生成 prompt 和命令记录，不调用模型
@@ -97,6 +100,8 @@ help        显示帮助
 --timeout-min <n>       单次 agent 调用超时，默认 30
 --port <n>              UI 端口，默认 4768
 ```
+
+UI 支持保存/选择配置预设，预设保存在 `.multi-agent/presets.json`。Run History 区域支持固定高度滚动、滚动到底自动加载更多，以及 `Clear` 清空 `.multi-agent/runs` 历史记录。
 
 ## Safety Notes
 
