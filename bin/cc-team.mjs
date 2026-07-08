@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 
@@ -138,12 +138,37 @@ class NamespacedLruCache {
 }
 
 const AGENTS = new Set(["claude", "codex"]);
+const CLAUDE_PERMISSION_MODES = new Set(["", "acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"]);
 const CLAUDE_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
 const CODEX_EFFORTS = new Set(["", "minimal", "low", "medium", "high", "xhigh"]);
+const CODEX_SANDBOXES = new Set(["", "read-only", "workspace-write", "danger-full-access"]);
+const CODEX_APPROVAL_POLICIES = new Set(["", "untrusted", "on-failure", "on-request", "never"]);
+const COMPACT_STRATEGIES = new Set(["auto", "none", "artifact", "agent-native", "split-stage"]);
+const DEFAULT_CLAUDE_PERMISSION_MODE = "bypassPermissions";
+const DEFAULT_CODEX_SANDBOX = "danger-full-access";
+const DEFAULT_CODEX_APPROVAL_POLICY = "never";
 const DEFAULT_TIMEOUT_MIN = 30;
 const DEFAULT_RUN_PAGE_SIZE = 12;
 const DEFAULT_UI_PORT = 4768;
+const DEFAULT_HEARTBEAT_MS = 15_000;
 const CACHE_VERSION = "cc-team-cache-v2";
+const AGENT_ARTIFACT_MIN_CHARS = {
+  implement: 120,
+  review: 250,
+  plan: 300,
+  default: 200
+};
+const SUBSTANTIAL_STAGE_MIN_CHARS = 500;
+const STATUS_ONLY_MAX_CHARS = 1200;
+const STATUS_ONLY_PATTERNS = [
+  /^\s*(正在|已|已经|我将|我会|开始|准备|现在|好的).{0,120}(整合|收集|汇总|写入|生成|创建|保存|计划文件|文档|artifact|产物).{0,80}[。.!！]*\s*$/iu,
+  /正在.{0,60}(整合|收集|写入|生成)/iu,
+  /已.{0,60}(收集|整合).{0,60}(信息|上下文)/iu,
+  /写入计划文件/iu,
+  /I(?:'m| am)\s+(?:now\s+)?(?:writing|creating|preparing|saving)\s+(?:the\s+)?(?:plan|artifact|file)/iu,
+  /I have (?:now )?(?:collected|gathered) enough information/iu,
+  /writing (?:the\s+)?plan file/iu
+];
 const READ_CACHE = {
   uiHtml: new NamespacedLruCache("cc-team:ui:v1", { capacity: 1 }),
   presets: new NamespacedLruCache("cc-team:presets:v1", { capacity: 64, ttlMs: 10 * 60 * 1000 }),
@@ -256,9 +281,12 @@ function parseOptions(args) {
   const options = {
     _: [],
     dryRun: false,
+    analysisOnly: process.env.CC_TEAM_ANALYSIS_ONLY === "1",
+    qualityGate: process.env.CC_TEAM_QUALITY_GATE !== "0",
     json: false,
     skipReview: false,
     skipCodex: process.env.CC_TEAM_SKIP_CODEX === "1",
+    skipPlanning: false,
     timeoutMin: DEFAULT_TIMEOUT_MIN,
     workspace: process.cwd(),
     lead: "claude",
@@ -266,11 +294,16 @@ function parseOptions(args) {
     rounds: undefined,
     agentFallback: process.env.CC_TEAM_AGENT_FALLBACK === "1",
     claudeModel: process.env.CC_TEAM_CLAUDE_MODEL || "",
+    claudePermissionMode: process.env.CC_TEAM_CLAUDE_PERMISSION_MODE || DEFAULT_CLAUDE_PERMISSION_MODE,
+    claudeBypassPermissions: process.env.CC_TEAM_CLAUDE_BYPASS_PERMISSIONS === "1",
     codexModel: process.env.CC_TEAM_CODEX_MODEL || "",
     codexProvider: process.env.CC_TEAM_CODEX_PROVIDER || "",
+    codexSandbox: process.env.CC_TEAM_CODEX_SANDBOX || DEFAULT_CODEX_SANDBOX,
+    codexApprovalPolicy: process.env.CC_TEAM_CODEX_APPROVAL_POLICY || DEFAULT_CODEX_APPROVAL_POLICY,
     effort: process.env.CC_TEAM_EFFORT || "",
     claudeEffort: process.env.CC_TEAM_CLAUDE_EFFORT || "",
     codexEffort: process.env.CC_TEAM_CODEX_EFFORT || "",
+    compactStrategy: process.env.CC_TEAM_COMPACT_STRATEGY || "auto",
     host: "127.0.0.1",
     port: DEFAULT_UI_PORT
   };
@@ -323,11 +356,30 @@ function parseOptions(args) {
       case "claude-model":
         options.claudeModel = nextValue();
         break;
+      case "claude-permission-mode":
+      case "claude-permissions":
+        options.claudePermissionMode = nextValue();
+        break;
+      case "claude-bypass-permissions":
+      case "dangerously-skip-claude-permissions":
+        options.claudeBypassPermissions = true;
+        break;
+      case "no-claude-bypass-permissions":
+        options.claudeBypassPermissions = false;
+        break;
       case "codex-model":
         options.codexModel = nextValue();
         break;
       case "codex-provider":
         options.codexProvider = nextValue();
+        break;
+      case "codex-sandbox":
+        options.codexSandbox = nextValue();
+        break;
+      case "codex-approval-policy":
+      case "codex-approval":
+      case "codex-ask-for-approval":
+        options.codexApprovalPolicy = nextValue();
         break;
       case "effort":
       case "reasoning-effort":
@@ -339,6 +391,10 @@ function parseOptions(args) {
       case "codex-effort":
         options.codexEffort = nextValue();
         break;
+      case "compact-strategy":
+      case "compact":
+        options.compactStrategy = nextValue();
+        break;
       case "host":
         options.host = nextValue();
         break;
@@ -348,11 +404,24 @@ function parseOptions(args) {
       case "dry-run":
         options.dryRun = true;
         break;
+      case "analysis-only":
+      case "read-only-stage":
+        options.analysisOnly = true;
+        break;
+      case "quality-gate":
+        options.qualityGate = true;
+        break;
+      case "no-quality-gate":
+        options.qualityGate = false;
+        break;
       case "json":
         options.json = true;
         break;
       case "skip-review":
         options.skipReview = true;
+        break;
+      case "skip-planning":
+        options.skipPlanning = true;
         break;
       case "skip-codex":
         options.skipCodex = true;
@@ -384,8 +453,12 @@ function parseOptions(args) {
   validateAgent("lead", options.lead);
   if (options.reviewer) validateAgent("reviewer", options.reviewer);
   validateWorkflow(options.workflow);
+  validateClaudePermissionMode(options.claudePermissionMode);
   validateClaudeEffort(options.claudeEffort);
   validateCodexEffort(options.codexEffort);
+  validateCodexSandbox(options.codexSandbox);
+  validateCodexApprovalPolicy(options.codexApprovalPolicy);
+  validateCompactStrategy(options.compactStrategy);
   if (!Number.isFinite(options.timeoutMin) || options.timeoutMin <= 0) {
     throw new Error("--timeout-min must be a positive number");
   }
@@ -438,6 +511,7 @@ async function commandProbe(options) {
   const context = createRunContext(options, "probe", "Probe Claude and Codex CLI connectivity.");
   const probeOptions = {
     ...options,
+    qualityGate: false,
     timeoutMin: Math.min(options.timeoutMin, 3)
   };
   writeRunManifest(context, probeOptions);
@@ -525,8 +599,33 @@ async function commandRun(options) {
   const task = loadTask(options);
   const context = createRunContext(options, options.workflow, task);
   writeRunManifest(context, options);
-  await runWorkflow(context, options);
-  printRunSummary(context, `${WORKFLOWS[options.workflow].label} workflow complete`);
+  recordRunEvent(context.runDir, {
+    phase: "workflow-start",
+    workflow: options.workflow,
+    label: "workflow",
+    agent: "orchestrator"
+  });
+  try {
+    await runWorkflow(context, options);
+    recordRunEvent(context.runDir, {
+      phase: "workflow-exit",
+      workflow: options.workflow,
+      label: "workflow",
+      agent: "orchestrator",
+      code: 0
+    });
+    printRunSummary(context, `${WORKFLOWS[options.workflow].label} workflow complete`);
+  } catch (error) {
+    recordRunEvent(context.runDir, {
+      phase: "workflow-exit",
+      workflow: options.workflow,
+      label: "workflow",
+      agent: "orchestrator",
+      code: 1,
+      error: error.message
+    });
+    throw error;
+  }
 }
 
 async function commandUi(options) {
@@ -538,7 +637,7 @@ async function commandUi(options) {
       const url = new URL(request.url, `http://${options.host}:${options.port}`);
 
       if (request.method === "GET" && url.pathname === "/") {
-        sendHtml(response, renderUiHtml(), request);
+        sendHtml(response, renderUiHtml(workspace), request);
         return;
       }
 
@@ -632,6 +731,11 @@ async function commandUi(options) {
 }
 
 async function runWorkflow(context, options) {
+  if (options.analysisOnly) {
+    await runAnalysisOnlyWorkflow(context, options);
+    return;
+  }
+
   switch (options.workflow) {
     case "pair":
       await runPairWorkflow(context, options);
@@ -657,7 +761,7 @@ async function runWorkflow(context, options) {
 }
 
 async function runPairWorkflow(context, options) {
-  await runPlanningRound(context, options);
+  await maybeRunPlanningRound(context, options);
   await runImplementation(context, options);
   if (!options.skipReview) {
     await runReview(context, options);
@@ -671,7 +775,7 @@ async function runCodexBridgeWorkflow(context, options) {
     reviewer: "codex"
   };
 
-  await runPlanningRound(context, bridgeOptions);
+  await maybeRunPlanningRound(context, bridgeOptions);
   await runSpecialistReview(context, bridgeOptions, {
     agent: "codex",
     label: "codex-bridge-advice",
@@ -693,7 +797,7 @@ async function runCodexBridgeWorkflow(context, options) {
 
 async function runEnsembleWorkflow(context, options) {
   const rounds = options.rounds || WORKFLOWS.ensemble.defaultRounds;
-  await runPlanningRound(context, options);
+  await maybeRunPlanningRound(context, options);
 
   for (let round = 1; round <= rounds; round += 1) {
     await runImplementation(context, options, {
@@ -711,6 +815,7 @@ async function runEnsembleWorkflow(context, options) {
 }
 
 async function runSwarmWorkflow(context, options) {
+  const rounds = options.rounds || WORKFLOWS.swarm.defaultRounds;
   console.log(`\nDecomposing task with Claude and Codex...`);
   await Promise.all([
     runAgent({
@@ -732,17 +837,45 @@ async function runSwarmWorkflow(context, options) {
   ]);
 
   writeSwarmBrief(context);
-  await runImplementation(context, options, {
-    label: `${options.lead}-swarm-implement`,
-    extra: "Use the swarm decomposition brief as the execution plan. Keep writes serialized in this workspace."
-  });
 
-  if (!options.skipReview) {
-    await runReview(context, options, {
-      label: `${getReviewer(options)}-swarm-review`,
-      extra: "Check whether the implementation covered the decomposed subtasks and whether any dependency was skipped."
+  for (let round = 1; round <= rounds; round += 1) {
+    const suffix = rounds > 1 ? `-r${round}` : "";
+    await runImplementation(context, options, {
+      label: `${options.lead}-swarm-implement${suffix}`,
+      extra: [
+        "Use the swarm decomposition brief as the execution plan. Keep writes serialized in this workspace.",
+        rounds > 1 ? `This is execution round ${round} of ${rounds}; use prior reviews in this run directory as coordination messages.` : ""
+      ].filter(Boolean).join("\n")
     });
+
+    if (!options.skipReview) {
+      await runReview(context, options, {
+        label: `${getReviewer(options)}-swarm-review${suffix}`,
+        extra: "Check whether the implementation covered the decomposed subtasks and whether any dependency was skipped."
+      });
+    }
   }
+}
+
+async function maybeRunPlanningRound(context, options) {
+  if (!options.skipPlanning) {
+    await runPlanningRound(context, options);
+    return;
+  }
+  const skippedBrief = [
+    "# Planning skipped",
+    "",
+    "Planning was skipped by `--skip-planning`.",
+    "",
+    "Use the task text and any referenced prior-stage artifacts as the coordination brief.",
+    "",
+    "Task:",
+    "",
+    context.task.trim(),
+    ""
+  ].join("\n");
+  writeFileSync(context.files.brief, skippedBrief, "utf8");
+  console.log("skipped planning (using task as collaboration brief)");
 }
 
 async function runConsensusWorkflow(context, options) {
@@ -885,8 +1018,9 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
   const stderrFile = join(context.runDir, `${label}.stderr.txt`);
   const resultFile = join(context.runDir, `${label}.md`);
   const commandFile = join(context.runDir, `${label}.command.txt`);
+  const executionPrompt = buildAgentExecutionPrompt(prompt, { agent, mode, label, options });
 
-  writeFileSync(promptFile, prompt, "utf8");
+  writeFileSync(promptFile, executionPrompt, "utf8");
 
   const invocation = buildInvocation(agent, mode, context.workspace, resultFile, options);
   writeFileSync(commandFile, `${formatCommand(invocation.command, invocation.args)}\n`, "utf8");
@@ -931,10 +1065,14 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
 
   const result = await runProcess(invocation.command, invocation.args, {
     cwd: context.workspace,
-    input: prompt,
+    input: executionPrompt,
     timeoutMs: options.timeoutMin * 60_000,
     allowFailure: true,
-    completionFile: agent === "codex" ? resultFile : ""
+    completionFile: agent === "codex" ? resultFile : "",
+    label,
+    agent,
+    runDir: context.runDir,
+    heartbeatMs: DEFAULT_HEARTBEAT_MS
   });
 
   writeFileSync(stdoutFile, result.stdout, "utf8");
@@ -943,12 +1081,62 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
   if (result.code !== 0) {
     const failure = formatProcessFailure(invocation.command, invocation.args, result);
     if (canUseExistingAgentArtifact(agent, resultFile, result)) {
+      const qualityFailure = validateAgentArtifact({
+        agent,
+        mode,
+        label,
+        context,
+        options,
+        resultFile,
+        stdout: result.stdout,
+        stderr: result.stderr
+      });
+      if (qualityFailure) {
+        await handleAgentQualityFailure({
+          agent,
+          mode,
+          prompt,
+          context,
+          options,
+          label,
+          resultFile,
+          qualityFailure
+        });
+        return;
+      }
       appendArtifactWarning(resultFile, [
         `Codex process exited with code ${result.code} after writing this artifact.`,
         "The artifact is preserved because it is non-empty; review it before using for high-stakes work."
       ].join(" "));
       console.log(`done    ${label} (artifact preserved after process warning)`);
       return;
+    }
+    if (isContextOverflowFailure(failure)) {
+      const compactResult = await runAgentCompactRetry({
+        agent,
+        mode,
+        prompt,
+        context,
+        options,
+        label,
+        resultFile,
+        failure
+      });
+      if (compactResult.ok) return;
+      const skippedFallbackFile = join(context.runDir, `${label}.fallback-skipped.md`);
+      writeFileSync(skippedFallbackFile, buildFallbackSkippedMarkdown({
+        label,
+        originalAgent: agent,
+        failure: compactResult.failure || failure,
+        reason: compactResult.skipped
+          ? "context-overflow-compact-disabled"
+          : "context-overflow-compact-retry-failed"
+      }), "utf8");
+      throw new Error([
+        compactResult.failure || failure,
+        "",
+        "Fallback skipped: the failed agent exhausted its context window. Retrying with another agent would likely waste tokens; use compact retry or split the stage first."
+      ].join("\n"));
     }
     if (!options.agentFallback) {
       throw new Error(failure);
@@ -971,7 +1159,157 @@ async function runAgent({ agent, mode, prompt, context, options, label }) {
     writeFileSync(resultFile, `${output}\n`, "utf8");
   }
 
+  const qualityFailure = validateAgentArtifact({
+    agent,
+    mode,
+    label,
+    context,
+    options,
+    resultFile,
+    stdout: result.stdout,
+    stderr: result.stderr
+  });
+  if (qualityFailure) {
+    await handleAgentQualityFailure({
+      agent,
+      mode,
+      prompt,
+      context,
+      options,
+      label,
+      resultFile,
+      qualityFailure
+    });
+    return;
+  }
+
   console.log(`done    ${label}`);
+}
+
+async function runAgentCompactRetry({ agent, mode, prompt, context, options, label, resultFile, failure }) {
+  const strategy = options.compactStrategy || "auto";
+  if (strategy === "none" || strategy === "split-stage") {
+    return {
+      ok: false,
+      skipped: true,
+      failure: [
+        failure,
+        "",
+        `Compact retry skipped by strategy: ${strategy}.`
+      ].join("\n")
+    };
+  }
+
+  const retryLabel = `${label}.compact-retry`;
+  const retryPrompt = buildAgentExecutionPrompt(
+    buildAgentCompactRetryPrompt({ agent, mode, prompt, context, label, failure, strategy }),
+    { agent, mode, label: retryLabel, options }
+  );
+  const retryPromptFile = join(context.runDir, `${retryLabel}.prompt.md`);
+  const retryCommandFile = join(context.runDir, `${retryLabel}.command.txt`);
+  const retryStdoutFile = join(context.runDir, `${retryLabel}.stdout.txt`);
+  const retryStderrFile = join(context.runDir, `${retryLabel}.stderr.txt`);
+  const invocation = buildInvocation(agent, mode, context.workspace, resultFile, options);
+
+  console.log(`compact ${label}: retrying ${agent} with ${strategy} strategy`);
+  writeFileSync(retryPromptFile, retryPrompt, "utf8");
+  writeFileSync(retryCommandFile, `${formatCommand(invocation.command, invocation.args)}\n`, "utf8");
+  if (existsSync(resultFile)) rmSync(resultFile, { force: true });
+
+  const result = await runProcess(invocation.command, invocation.args, {
+    cwd: context.workspace,
+    input: retryPrompt,
+    timeoutMs: options.timeoutMin * 60_000,
+    allowFailure: true,
+    completionFile: agent === "codex" ? resultFile : "",
+    label: retryLabel,
+    agent,
+    runDir: context.runDir,
+    heartbeatMs: DEFAULT_HEARTBEAT_MS
+  });
+
+  writeFileSync(retryStdoutFile, result.stdout, "utf8");
+  writeFileSync(retryStderrFile, result.stderr, "utf8");
+  if (result.code !== 0) {
+    return {
+      ok: false,
+      failure: [
+        failure,
+        "",
+        `Compact retry also failed:`,
+        formatProcessFailure(invocation.command, invocation.args, result)
+      ].join("\n")
+    };
+  }
+
+  if (agent === "claude" || !existsSync(resultFile)) {
+    const output = result.stdout.trim() || result.stderr.trim();
+    writeFileSync(resultFile, `${output}\n`, "utf8");
+  }
+
+  const qualityFailure = validateAgentArtifact({
+    agent,
+    mode,
+    label: retryLabel,
+    context,
+    options,
+    resultFile,
+    stdout: result.stdout,
+    stderr: result.stderr
+  });
+  if (qualityFailure) {
+    return {
+      ok: false,
+      failure: buildArtifactQualityError(agent, retryLabel, qualityFailure)
+    };
+  }
+
+  prependCompactNotice(resultFile, agent, strategy, failure);
+  console.log(`done    ${label} (${agent} compact retry)`);
+  return { ok: true };
+}
+
+function buildAgentCompactRetryPrompt({ agent, mode, prompt, context, label, failure, strategy }) {
+  return [
+    `You are ${agent} recovering a failed ${mode} artifact for cc-team.`,
+    "",
+    `Compact strategy: ${strategy}`,
+    `Workspace: ${context.workspace}`,
+    `Run directory: ${context.runDir}`,
+    `Original artifact label: ${label}`,
+    "",
+    "The previous attempt failed because the context window was exhausted.",
+    "Recover by using the agent/framework's compact pattern where available:",
+    "- Prefer existing run artifacts and summaries over broad source reads.",
+    "- Read task.md, collaboration-brief.md, and prior *.md artifacts in this run directory first.",
+    "- If source verification is required, use targeted rg/Select-String for exact symbols only.",
+    "- Do not redo broad web search or recursive repository scans.",
+    "- If the task is still too large, produce a split-stage recovery plan instead of consuming more context.",
+    "",
+    "Primary failure:",
+    "",
+    "```text",
+    compactFailureForPrompt(failure),
+    "```",
+    "",
+    "Original request, compacted:",
+    "",
+    "```text",
+    String(prompt || "").slice(0, 8000),
+    "```",
+    "",
+    "Return the complete requested Markdown artifact."
+  ].join("\n");
+}
+
+function prependCompactNotice(file, agent, strategy, failure) {
+  const body = existsSync(file) ? readFileSync(file, "utf8").trim() : "";
+  const notice = [
+    `> Compact retry notice: ${agent} regenerated this artifact after a context-window failure using strategy \`${strategy}\`.`,
+    `> Primary failure: ${compactFailureForPrompt(failure).split("\n")[0]}`,
+    ""
+  ].join("\n");
+  writeFileSync(file, `${notice}${body}\n`, "utf8");
 }
 
 function canUseExistingAgentArtifact(agent, resultFile, result) {
@@ -982,6 +1320,32 @@ function canUseExistingAgentArtifact(agent, resultFile, result) {
   } catch {
     return false;
   }
+}
+
+function isContextOverflowFailure(text) {
+  return /context (?:window|length)|ran out of room|maximum context|too many tokens|token limit/i.test(String(text || ""));
+}
+
+function buildFallbackSkippedMarkdown({ label, originalAgent, failure, reason }) {
+  return [
+    `# ${label} fallback skipped`,
+    "",
+    `Fallback from ${originalAgent} was skipped.`,
+    "",
+    `Reason: ${reason}`,
+    "",
+    "Primary failure:",
+    "",
+    "```text",
+    compactFailureForPrompt(failure),
+    "```",
+    "",
+    "Recommended recovery:",
+    "- Compact the prompt.",
+    "- Reuse prior artifacts instead of re-reading the full repository.",
+    "- Split official-document research from project-source analysis.",
+    ""
+  ].join("\n");
 }
 
 function appendArtifactWarning(file, warning) {
@@ -996,7 +1360,32 @@ function appendArtifactWarning(file, warning) {
 
 async function runAgentFallback({ originalAgent, mode, prompt, context, options, label, resultFile, failure }) {
   const fallbackAgent = oppositeAgent(originalAgent);
-  const fallbackPrompt = buildAgentFallbackPrompt(originalAgent, fallbackAgent, prompt, failure);
+  if (fallbackAgent === "codex" && options.skipCodex) {
+    const skippedFallbackFile = join(context.runDir, `${label}.fallback-codex.skipped.md`);
+    const skippedText = [
+      `# ${label} fallback skipped`,
+      "",
+      `Fallback from ${originalAgent} to Codex was requested, but Codex is disabled by \`--skip-codex\` or \`CC_TEAM_SKIP_CODEX=1\`.`,
+      "",
+      "Primary failure:",
+      "",
+      "```text",
+      compactFailureForPrompt(failure),
+      "```",
+      ""
+    ].join("\n");
+    writeFileSync(skippedFallbackFile, skippedText, "utf8");
+    throw new Error([
+      failure,
+      "",
+      "Fallback Codex is disabled by --skip-codex; no Codex fallback was invoked."
+    ].join("\n"));
+  }
+  const rawFallbackPrompt = buildAgentFallbackPrompt(originalAgent, fallbackAgent, prompt, failure);
+  const fallbackPrompt = buildAgentExecutionPrompt(
+    rawFallbackPrompt,
+    { agent: fallbackAgent, mode, label: `${label}-fallback`, options }
+  );
   const fallbackCommandFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.command.txt`);
   const fallbackPromptFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.prompt.md`);
   const fallbackStdoutFile = join(context.runDir, `${label}.fallback-${fallbackAgent}.stdout.txt`);
@@ -1015,7 +1404,11 @@ async function runAgentFallback({ originalAgent, mode, prompt, context, options,
     input: fallbackPrompt,
     timeoutMs: options.timeoutMin * 60_000,
     allowFailure: true,
-    completionFile: fallbackAgent === "codex" ? resultFile : ""
+    completionFile: fallbackAgent === "codex" ? resultFile : "",
+    label: `${label}.fallback-${fallbackAgent}`,
+    agent: fallbackAgent,
+    runDir: context.runDir,
+    heartbeatMs: DEFAULT_HEARTBEAT_MS
   });
 
   writeFileSync(fallbackStdoutFile, fallbackResult.stdout, "utf8");
@@ -1023,6 +1416,36 @@ async function runAgentFallback({ originalAgent, mode, prompt, context, options,
 
   if (fallbackResult.code !== 0) {
     if (canUseExistingAgentArtifact(fallbackAgent, resultFile, fallbackResult)) {
+      const qualityFailure = validateAgentArtifact({
+        agent: fallbackAgent,
+        mode,
+        label,
+        context,
+        options,
+        resultFile,
+        stdout: fallbackResult.stdout,
+        stderr: fallbackResult.stderr
+      });
+      if (qualityFailure) {
+        const fallbackFailure = buildArtifactQualityError(fallbackAgent, label, qualityFailure);
+        writeFileSync(
+          join(context.runDir, `${label}.fallback-${fallbackAgent}.quality-failure.md`),
+          buildArtifactQualityFailureMarkdown({
+            agent: fallbackAgent,
+            label,
+            mode,
+            resultFile,
+            failure: qualityFailure
+          }),
+          "utf8"
+        );
+        throw new Error([
+          failure,
+          "",
+          `Fallback ${fallbackAgent} wrote an unusable artifact after timeout:`,
+          fallbackFailure
+        ].join("\n"));
+      }
       appendArtifactWarning(resultFile, [
         `${fallbackAgent} fallback process exited with code ${fallbackResult.code} after writing this artifact.`,
         "The artifact is preserved because it is non-empty; review it before using for high-stakes work."
@@ -1043,6 +1466,64 @@ async function runAgentFallback({ originalAgent, mode, prompt, context, options,
   if (fallbackAgent === "claude" || !existsSync(resultFile)) {
     const output = fallbackResult.stdout.trim() || fallbackResult.stderr.trim();
     writeFileSync(resultFile, `${output}\n`, "utf8");
+  }
+
+  const qualityFailure = validateAgentArtifact({
+    agent: fallbackAgent,
+    mode,
+    label,
+    context,
+    options,
+    resultFile,
+    stdout: fallbackResult.stdout,
+    stderr: fallbackResult.stderr
+  });
+  if (qualityFailure) {
+    writeFileSync(
+      join(context.runDir, `${label}.fallback-${fallbackAgent}.quality-failure.md`),
+      buildArtifactQualityFailureMarkdown({
+        agent: fallbackAgent,
+        label,
+        mode,
+        resultFile,
+        failure: qualityFailure
+      }),
+      "utf8"
+    );
+    if (fallbackAgent === "claude") {
+      const retry = await runClaudeDirectRetry({
+        mode,
+        prompt: rawFallbackPrompt,
+        context,
+        options,
+        label: `${label}.fallback-${fallbackAgent}`,
+        resultFile,
+        qualityFailure
+      });
+      if (retry.ok) {
+        prependFallbackNotice(resultFile, originalAgent, fallbackAgent, failure);
+        console.log(`done    ${label} (${fallbackAgent} fallback, stdout retry)`);
+        return;
+      }
+      writeFileSync(
+        join(context.runDir, `${label}.fallback-${fallbackAgent}.retry-quality-failure.md`),
+        buildArtifactQualityFailureMarkdown({
+          agent: fallbackAgent,
+          label,
+          mode,
+          resultFile,
+          failure: retry.qualityFailure || qualityFailure
+        }),
+        "utf8"
+      );
+    }
+    const fallbackFailure = buildArtifactQualityError(fallbackAgent, label, qualityFailure);
+    throw new Error([
+      failure,
+      "",
+      `Fallback ${fallbackAgent} produced an unusable artifact:`,
+      fallbackFailure
+    ].join("\n"));
   }
 
   prependFallbackNotice(resultFile, originalAgent, fallbackAgent, failure);
@@ -1098,9 +1579,263 @@ function compactFailureForPrompt(failure) {
   return String(failure || "").trim().slice(0, 2000);
 }
 
+function buildAgentExecutionPrompt(prompt, { agent, mode, label, options = {} }) {
+  if (options.qualityGate === false) return prompt;
+  const outputChannel = agent === "claude"
+    ? "directly to stdout"
+    : "through the final CLI response captured by the configured output artifact";
+  return [
+    prompt,
+    "",
+    "Output contract for cc-team:",
+    `- You are producing the final artifact for ${label} (${agent}/${mode}).`,
+    "- You may use Skills, subagents, planning tools, scratch files, or internal notes if your CLI supports them.",
+    `- Regardless of any internal delegation, the final answer must be emitted ${outputChannel} as complete Markdown.`,
+    "- Do not finish with only a progress/status sentence such as 'writing the plan file' or 'collected enough information'.",
+    "- If you create or update a separate plan/artifact file, include its path and the full useful content or a faithful detailed summary in the final artifact.",
+    "- The orchestrator will treat status-only output as a failed artifact and may retry or hand off to the other agent."
+  ].join("\n");
+}
+
+function validateAgentArtifact({ agent, mode, label, context, options, resultFile, stdout = "", stderr = "" }) {
+  if (options.qualityGate === false || options.dryRun) return null;
+  if (agent === "codex" && options.skipCodex) return null;
+
+  const text = readIfExists(resultFile).trim();
+  const combinedOutput = [text, stdout, stderr].filter(Boolean).join("\n").trim();
+  if (!text) {
+    return {
+      reason: "empty-artifact",
+      detail: `No Markdown artifact was written to ${resultFile}.`,
+      chars: 0,
+      excerpt: combinedOutput.slice(0, 1000)
+    };
+  }
+
+  const statusPattern = text.length <= STATUS_ONLY_MAX_CHARS
+    ? STATUS_ONLY_PATTERNS.find((pattern) => pattern.test(text))
+    : null;
+  if (statusPattern) {
+    return {
+      reason: "status-only-output",
+      detail: `Artifact looks like a progress/status sentence instead of the requested ${mode} output.`,
+      chars: text.length,
+      excerpt: text.slice(0, 1000)
+    };
+  }
+
+  const minChars = getMinArtifactChars(mode, label, context);
+  const hasMarkdownStructure = /(^|\n)\s{0,3}#{1,6}\s+\S/.test(text)
+    || /(^|\n)\s*[-*]\s+\S/.test(text)
+    || /(^|\n)\s*\d+\.\s+\S/.test(text);
+  if (text.length < minChars && !hasMarkdownStructure) {
+    return {
+      reason: "too-short-artifact",
+      detail: `Artifact is ${text.length} characters; expected at least ${minChars} or visible Markdown structure.`,
+      chars: text.length,
+      excerpt: text.slice(0, 1000)
+    };
+  }
+
+  if (isSubstantialStage(label, context) && text.length < SUBSTANTIAL_STAGE_MIN_CHARS) {
+    return {
+      reason: "short-stage-artifact",
+      detail: `This staged workflow artifact is ${text.length} characters; expected at least ${SUBSTANTIAL_STAGE_MIN_CHARS}.`,
+      chars: text.length,
+      excerpt: text.slice(0, 1000)
+    };
+  }
+
+  return null;
+}
+
+function getMinArtifactChars(mode, label, context) {
+  if (isSubstantialStage(label, context)) return SUBSTANTIAL_STAGE_MIN_CHARS;
+  return AGENT_ARTIFACT_MIN_CHARS[mode] || AGENT_ARTIFACT_MIN_CHARS.default;
+}
+
+function isSubstantialStage(label, context) {
+  const task = String(context?.task || "");
+  return context?.workflow === "consensus"
+    || String(label || "").includes("analysis")
+    || /阶段\s*[1-7]|项目体检|能力矩阵|链路测试|测试闭环|功能组|成熟化|最终复审/u.test(task);
+}
+
+async function handleAgentQualityFailure({ agent, mode, prompt, context, options, label, resultFile, qualityFailure }) {
+  const failureMarkdown = buildArtifactQualityFailureMarkdown({
+    agent,
+    label,
+    mode,
+    resultFile,
+    failure: qualityFailure
+  });
+  writeFileSync(join(context.runDir, `${label}.quality-failure.md`), failureMarkdown, "utf8");
+  if (existsSync(resultFile)) {
+    writeFileSync(join(context.runDir, `${label}.invalid-before-quality-recovery.md`), readFileSync(resultFile, "utf8"), "utf8");
+  }
+
+  if (agent === "claude") {
+    console.log(`retry   ${label}: claude stdout artifact was incomplete`);
+    const retry = await runClaudeDirectRetry({
+      mode,
+      prompt,
+      context,
+      options,
+      label,
+      resultFile,
+      qualityFailure
+    });
+    if (retry.ok) {
+      console.log(`done    ${label} (claude stdout retry)`);
+      return;
+    }
+    writeFileSync(
+      join(context.runDir, `${label}.retry-quality-failure.md`),
+      buildArtifactQualityFailureMarkdown({
+        agent,
+        label,
+        mode,
+        resultFile,
+        failure: retry.qualityFailure || qualityFailure
+      }),
+      "utf8"
+    );
+  }
+
+  const failure = buildArtifactQualityError(agent, label, qualityFailure);
+  if (!options.agentFallback) {
+    throw new Error(failure);
+  }
+  await runAgentFallback({
+    originalAgent: agent,
+    mode,
+    prompt,
+    context,
+    options,
+    label,
+    resultFile,
+    failure
+  });
+}
+
+async function runClaudeDirectRetry({ mode, prompt, context, options, label, resultFile, qualityFailure }) {
+  const retryPrompt = buildClaudeDirectRetryPrompt(prompt, qualityFailure);
+  const retryLabel = `${label}.claude-stdout-retry`;
+  const retryPromptFile = join(context.runDir, `${retryLabel}.prompt.md`);
+  const retryCommandFile = join(context.runDir, `${retryLabel}.command.txt`);
+  const retryStdoutFile = join(context.runDir, `${retryLabel}.stdout.txt`);
+  const retryStderrFile = join(context.runDir, `${retryLabel}.stderr.txt`);
+  const invocation = buildInvocation("claude", mode, context.workspace, resultFile, options);
+
+  writeFileSync(retryPromptFile, retryPrompt, "utf8");
+  writeFileSync(retryCommandFile, `${formatCommand(invocation.command, invocation.args)}\n`, "utf8");
+  if (existsSync(resultFile)) rmSync(resultFile, { force: true });
+
+  const result = await runProcess(invocation.command, invocation.args, {
+    cwd: context.workspace,
+    input: retryPrompt,
+    timeoutMs: options.timeoutMin * 60_000,
+    allowFailure: true,
+    label: retryLabel,
+    agent: "claude",
+    runDir: context.runDir,
+    heartbeatMs: DEFAULT_HEARTBEAT_MS
+  });
+
+  writeFileSync(retryStdoutFile, result.stdout, "utf8");
+  writeFileSync(retryStderrFile, result.stderr, "utf8");
+  if (result.code !== 0) {
+    return {
+      ok: false,
+      qualityFailure: {
+        reason: "retry-process-failed",
+        detail: formatProcessFailure(invocation.command, invocation.args, result),
+        chars: 0,
+        excerpt: result.stderr.trim() || result.stdout.trim()
+      }
+    };
+  }
+
+  const output = result.stdout.trim() || result.stderr.trim();
+  writeFileSync(resultFile, `${output}\n`, "utf8");
+  const retryFailure = validateAgentArtifact({
+    agent: "claude",
+    mode,
+    label,
+    context,
+    options,
+    resultFile,
+    stdout: result.stdout,
+    stderr: result.stderr
+  });
+  return retryFailure ? { ok: false, qualityFailure: retryFailure } : { ok: true };
+}
+
+function buildClaudeDirectRetryPrompt(prompt, qualityFailure) {
+  return [
+    "Your previous Claude CLI response was not accepted by the local cc-team orchestrator.",
+    "",
+    "Quality failure:",
+    "",
+    "```text",
+    formatQualityFailureForPrompt(qualityFailure),
+    "```",
+    "",
+    "Repair instruction:",
+    "- Do not call subagents, Skills, planning workflows, or write plan files in this retry.",
+    "- Re-read only what is necessary.",
+    "- Emit the complete requested Markdown artifact directly to stdout.",
+    "- Do not output a status sentence. Start with a Markdown heading.",
+    "",
+    "Original prompt:",
+    "",
+    prompt
+  ].join("\n");
+}
+
+function buildArtifactQualityError(agent, label, failure) {
+  return [
+    `${agent} produced an unusable artifact for ${label}.`,
+    `Reason: ${failure.reason}`,
+    failure.detail,
+    failure.excerpt ? `Excerpt:\n${failure.excerpt}` : ""
+  ].filter(Boolean).join("\n\n");
+}
+
+function buildArtifactQualityFailureMarkdown({ agent, label, mode, resultFile, failure }) {
+  return [
+    `# Artifact quality failure: ${label}`,
+    "",
+    `Agent: ${agent}`,
+    `Mode: ${mode}`,
+    `Result file: ${resultFile}`,
+    `Reason: ${failure.reason}`,
+    "",
+    "Detail:",
+    "",
+    failure.detail || "(none)",
+    "",
+    "Excerpt:",
+    "",
+    "```text",
+    failure.excerpt || "",
+    "```",
+    ""
+  ].join("\n");
+}
+
+function formatQualityFailureForPrompt(failure) {
+  return [
+    `Reason: ${failure.reason}`,
+    failure.detail || "",
+    failure.excerpt ? `Excerpt:\n${failure.excerpt}` : ""
+  ].filter(Boolean).join("\n").slice(0, 2000);
+}
+
 function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
   if (agent === "codex") {
-    const sandbox = mode === "implement" ? "workspace-write" : "read-only";
+    const sandbox = options.codexSandbox || DEFAULT_CODEX_SANDBOX;
+    const approvalPolicy = options.codexApprovalPolicy || DEFAULT_CODEX_APPROVAL_POLICY;
     const modelArgs = options.codexModel ? ["-m", options.codexModel] : [];
     const providerArgs = options.codexProvider ? ["-c", `model_provider=${options.codexProvider}`] : [];
     const effortArgs = options.codexEffort ? ["-c", `model_reasoning_effort=${options.codexEffort}`] : [];
@@ -1108,7 +1843,7 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
       command: "codex",
       args: [
         "-a",
-        "never",
+        approvalPolicy,
         "exec",
         ...modelArgs,
         ...providerArgs,
@@ -1127,15 +1862,17 @@ function buildInvocation(agent, mode, workspace, outputFile, options = {}) {
     };
   }
 
-  const permissionMode = mode === "implement" ? "acceptEdits" : "plan";
+  const permissionMode = options.claudePermissionMode || DEFAULT_CLAUDE_PERMISSION_MODE;
   const modelArgs = options.claudeModel ? ["--model", options.claudeModel] : [];
   const effortArgs = options.claudeEffort ? ["--effort", options.claudeEffort] : [];
+  const bypassArgs = options.claudeBypassPermissions ? ["--dangerously-skip-permissions"] : [];
   return {
     command: "claude",
     args: [
       "-p",
       ...modelArgs,
       ...effortArgs,
+      ...bypassArgs,
       "--input-format",
       "text",
       "--output-format",
@@ -1310,6 +2047,50 @@ function buildConsensusSynthesisPrompt(agent, context) {
   ].join("\n");
 }
 
+function buildAnalysisSynthesisPrompt(agent, context) {
+  const brief = readIfExists(context.files.brief);
+  const reviewer = getReviewer({ lead: agent });
+  const analysisReview = readIfExists(join(context.runDir, `${reviewer}-analysis-review.md`));
+  return [
+    `You are the ${agent} read-only stage synthesizer for a Claude + Codex local coding team.`,
+    "",
+    `Workspace: ${context.workspace}`,
+    "",
+    "Task:",
+    context.task.trim(),
+    "",
+    "Collaboration brief:",
+    brief || "(No collaboration brief was found.)",
+    "",
+    "Peer read-only review:",
+    analysisReview || "(No peer review was found.)",
+    "",
+    "Rules:",
+    "- Do not edit files.",
+    "- Produce the requested stage artifact, not an implementation patch.",
+    "- Include concrete file paths, functions, modules, test targets, and verification commands when applicable.",
+    "- Separate findings, risks, recommendations, test backlog, and input for the next stage."
+  ].join("\n");
+}
+
+function buildAnalysisDraftPrompt(agent, context) {
+  return [
+    `You are the ${agent} lead read-only analyst for a Claude + Codex local coding team.`,
+    "",
+    `Workspace: ${context.workspace}`,
+    "",
+    "Task:",
+    context.task.trim(),
+    "",
+    "Rules:",
+    "- Do not edit files.",
+    "- Produce a concrete draft of the requested stage artifact.",
+    "- Prefer prior stage artifacts and targeted file reads over broad repository scans.",
+    "- Include concrete file paths, functions, modules, test targets, and verification commands when applicable.",
+    "- Separate findings, risks, recommendations, test backlog, and input for the next stage."
+  ].join("\n");
+}
+
 function createRunContext(options, kind, task) {
   const workspace = resolve(options.workspace || process.cwd());
   const root = join(workspace, ".multi-agent", "runs");
@@ -1341,12 +2122,20 @@ function writeRunManifest(context, options) {
     lead: options.lead,
     reviewer: getReviewer(options),
     claudeModel: options.claudeModel || "",
+    claudePermissionMode: options.claudePermissionMode || "",
+    claudeBypassPermissions: Boolean(options.claudeBypassPermissions),
     codexModel: options.codexModel || "",
     codexProvider: options.codexProvider || "",
+    codexSandbox: options.codexSandbox || "",
+    codexApprovalPolicy: options.codexApprovalPolicy || "",
     effort: options.effort || "",
     claudeEffort: options.claudeEffort || "",
     codexEffort: options.codexEffort || "",
+    compactStrategy: options.compactStrategy || "auto",
     dryRun: Boolean(options.dryRun),
+    qualityGate: options.qualityGate !== false,
+    analysisOnly: Boolean(options.analysisOnly),
+    skipPlanning: Boolean(options.skipPlanning),
     skipReview: Boolean(options.skipReview),
     skipCodex: Boolean(options.skipCodex),
     timeoutMin: options.timeoutMin,
@@ -1355,6 +2144,91 @@ function writeRunManifest(context, options) {
 
   writeFileSync(join(context.runDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
   writeFileSync(context.files.task, `${context.task.trim()}\n`, "utf8");
+}
+
+function recordRunEvent(runDir, event) {
+  if (!runDir) return;
+  const payload = {
+    ts: new Date().toISOString(),
+    ...event
+  };
+  try {
+    appendFileSync(join(runDir, "events.ndjson"), `${JSON.stringify(payload)}\n`, "utf8");
+    updateRunStatus(runDir, payload);
+  } catch (error) {
+    if (process.env.DEBUG) {
+      console.error(`Failed to record run event: ${error.message}`);
+    }
+  }
+}
+
+function updateRunStatus(runDir, event) {
+  const statusPath = join(runDir, "status.json");
+  let status = {};
+  if (existsSync(statusPath)) {
+    try {
+      status = JSON.parse(readFileSync(statusPath, "utf8"));
+    } catch {
+      status = {};
+    }
+  }
+
+  const steps = Array.isArray(status.steps) ? status.steps : [];
+  if (event.label) {
+    const index = steps.findIndex((step) => step.label === event.label);
+    const previous = index >= 0 ? steps[index] : {
+      label: event.label,
+      agent: event.agent || "",
+      startedAt: event.ts
+    };
+    const next = {
+      ...previous,
+      agent: event.agent || previous.agent || "",
+      pid: event.pid || previous.pid || "",
+      state: event.phase === "exit"
+        ? (event.code === 0 ? "complete" : "failed")
+        : "running",
+      updatedAt: event.ts,
+      elapsed: event.elapsed || previous.elapsed || "",
+      stdout: event.stdout || previous.stdout || "",
+      stderr: event.stderr || previous.stderr || "",
+      lastOutputAge: event.lastOutputAge || previous.lastOutputAge || "",
+      artifact: event.artifact || previous.artifact || "",
+      error: event.error || previous.error || ""
+    };
+    if (event.phase === "exit") {
+      next.finishedAt = event.ts;
+      next.exitCode = event.code;
+    }
+    if (index >= 0) {
+      steps[index] = next;
+    } else {
+      steps.push(next);
+    }
+  }
+
+  const workflowExit = event.phase === "workflow-exit";
+  const workflowFailed = workflowExit && event.code !== 0;
+  const workflowComplete = workflowExit && event.code === 0;
+  const hasRunningStep = steps.some((step) => step.state === "running");
+  const hasFailedStep = steps.some((step) => step.state === "failed");
+  const allKnownStepsFinished = steps.length > 0 && !hasRunningStep;
+  const inferredComplete = !workflowExit && event.phase === "exit" && allKnownStepsFinished && !hasFailedStep;
+  const inferredFailed = !workflowExit && event.phase === "exit" && allKnownStepsFinished && hasFailedStep;
+  const nextStatus = {
+    runDir,
+    startedAt: status.startedAt || event.ts,
+    updatedAt: event.ts,
+    state: workflowComplete || inferredComplete
+      ? "complete"
+      : workflowFailed || inferredFailed
+        ? "failed"
+        : "running",
+    workflow: event.workflow || status.workflow || "",
+    lastEvent: event,
+    steps: steps.slice(-80)
+  };
+  writeFileSync(statusPath, `${JSON.stringify(nextStatus, null, 2)}\n`, "utf8");
 }
 
 function loadRunContext(options) {
@@ -1532,14 +2406,124 @@ function sanitizePresetConfig(config) {
     rounds: Number(config.rounds || 1),
     timeoutMin: Number(config.timeoutMin || DEFAULT_TIMEOUT_MIN),
     claudeModel: String(config.claudeModel || ""),
+    claudePermissionMode: String(config.claudePermissionMode || ""),
+    claudeBypassPermissions: Boolean(config.claudeBypassPermissions),
     codexModel: String(config.codexModel || ""),
+    codexProvider: String(config.codexProvider || ""),
+    codexSandbox: String(config.codexSandbox || ""),
+    codexApprovalPolicy: String(config.codexApprovalPolicy || ""),
     claudeEffort: String(config.claudeEffort || ""),
     codexEffort: String(config.codexEffort || ""),
+    compactStrategy: String(config.compactStrategy || "auto"),
     task: String(config.task || ""),
     dryRun: Boolean(config.dryRun),
+    qualityGate: config.qualityGate !== false,
+    analysisOnly: Boolean(config.analysisOnly),
+    skipPlanning: Boolean(config.skipPlanning),
     skipReview: Boolean(config.skipReview),
+    skipCodex: Boolean(config.skipCodex),
     agentFallback: config.agentFallback !== false
   };
+}
+
+async function runAnalysisOnlyWorkflow(context, options) {
+  if (options.workflow === "consensus") {
+    await runConsensusWorkflow(context, options);
+    return;
+  }
+
+  if (options.workflow === "swarm") {
+    console.log(`\nDecomposing task with Claude and Codex in read-only mode...`);
+    await Promise.all([
+      runAgent({
+        agent: "claude",
+        mode: "plan",
+        prompt: buildDecompositionPrompt("claude", context),
+        context,
+        options,
+        label: "claude-analysis-decompose"
+      }),
+      runAgent({
+        agent: "codex",
+        mode: "plan",
+        prompt: buildDecompositionPrompt("codex", context),
+        context,
+        options,
+        label: "codex-analysis-decompose"
+      })
+    ]);
+    writeSwarmBrief(context);
+    await runAgent({
+      agent: options.lead,
+      mode: "plan",
+      prompt: buildAnalysisSynthesisPrompt(options.lead, context),
+      context,
+      options,
+      label: `${options.lead}-analysis-synthesis`
+    });
+    return;
+  }
+
+  if (options.workflow === "pair" || options.workflow === "codex-bridge") {
+    await runPairAnalysisOnlyWorkflow(context, options);
+    return;
+  }
+
+  await runPlanningRound(context, options);
+  if (!options.skipReview) {
+    await runSpecialistReview(context, options, {
+      agent: getReviewer(options),
+      label: `${getReviewer(options)}-analysis-review`,
+      title: `${getReviewer(options)} read-only review`,
+      focus: "Review the stage artifact plan and identify gaps. Do not edit files."
+    });
+  }
+  await runAgent({
+    agent: options.lead,
+    mode: "plan",
+    prompt: buildAnalysisSynthesisPrompt(options.lead, context),
+    context,
+    options,
+    label: `${options.lead}-analysis-synthesis`
+  });
+}
+
+async function runPairAnalysisOnlyWorkflow(context, options) {
+  const lead = options.lead || "codex";
+  const reviewer = getReviewer(options);
+  console.log(`\nDrafting read-only stage artifact with ${lead}...`);
+  await runAgent({
+    agent: lead,
+    mode: "plan",
+    prompt: buildAnalysisDraftPrompt(lead, context),
+    context,
+    options,
+    label: `${lead}-analysis-draft`
+  });
+
+  const draft = readIfExists(join(context.runDir, `${lead}-analysis-draft.md`));
+  if (draft) {
+    writeFileSync(context.files.brief, draft, "utf8");
+  }
+
+  if (!options.skipReview) {
+    await runSpecialistReview(context, options, {
+      agent: reviewer,
+      label: `${reviewer}-analysis-review`,
+      title: `${reviewer} read-only review`,
+      focus: "Review the lead draft for missing coverage, vague tests, incorrect file references, and risky assumptions. Do not edit files."
+    });
+  }
+
+  console.log(`\nSynthesizing read-only stage artifact with ${lead}...`);
+  await runAgent({
+    agent: lead,
+    mode: "plan",
+    prompt: buildAnalysisSynthesisPrompt(lead, context),
+    context,
+    options,
+    label: `${lead}-analysis-synthesis`
+  });
 }
 
 function writePresetsFile(workspace, data) {
@@ -1567,16 +2551,30 @@ function startUiJob(body, { workspace, script, jobs }) {
   const timeoutMin = Number(body.timeoutMin || DEFAULT_TIMEOUT_MIN);
   const rounds = body.rounds ? Number(body.rounds) : undefined;
   const claudeModel = String(body.claudeModel || "").trim();
+  const claudePermissionMode = String(body.claudePermissionMode || "").trim();
+  const claudeBypassPermissions = Boolean(body.claudeBypassPermissions);
   const codexModel = String(body.codexModel || "").trim();
+  const codexProvider = String(body.codexProvider || "").trim();
+  const codexSandbox = String(body.codexSandbox || "").trim();
+  const codexApprovalPolicy = String(body.codexApprovalPolicy || "").trim();
+  const qualityGate = body.qualityGate !== false;
+  const analysisOnly = Boolean(body.analysisOnly);
+  const skipPlanning = Boolean(body.skipPlanning);
+  const skipCodex = Boolean(body.skipCodex);
   const legacyEffort = String(body.effort || "").trim();
   const claudeEffort = String(body.claudeEffort || (CLAUDE_EFFORTS.has(legacyEffort) ? legacyEffort : "")).trim();
   const codexEffort = String(body.codexEffort || (CODEX_EFFORTS.has(legacyEffort) ? legacyEffort : "")).trim();
+  const compactStrategy = String(body.compactStrategy || "auto").trim();
 
   validateWorkflow(workflow);
   validateAgent("lead", lead);
   validateAgent("reviewer", reviewer);
+  validateClaudePermissionMode(claudePermissionMode);
   validateClaudeEffort(claudeEffort);
   validateCodexEffort(codexEffort);
+  validateCodexSandbox(codexSandbox);
+  validateCodexApprovalPolicy(codexApprovalPolicy);
+  validateCompactStrategy(compactStrategy);
 
   const args = [
     script,
@@ -1599,8 +2597,23 @@ function startUiJob(body, { workspace, script, jobs }) {
   if (claudeModel) {
     args.push("--claude-model", claudeModel);
   }
+  if (claudePermissionMode) {
+    args.push("--claude-permission-mode", claudePermissionMode);
+  }
+  if (claudeBypassPermissions) {
+    args.push("--claude-bypass-permissions");
+  }
   if (codexModel) {
     args.push("--codex-model", codexModel);
+  }
+  if (codexProvider) {
+    args.push("--codex-provider", codexProvider);
+  }
+  if (codexSandbox) {
+    args.push("--codex-sandbox", codexSandbox);
+  }
+  if (codexApprovalPolicy) {
+    args.push("--codex-approval-policy", codexApprovalPolicy);
   }
   if (claudeEffort) {
     args.push("--claude-effort", claudeEffort);
@@ -1608,11 +2621,26 @@ function startUiJob(body, { workspace, script, jobs }) {
   if (codexEffort) {
     args.push("--codex-effort", codexEffort);
   }
+  if (compactStrategy) {
+    args.push("--compact-strategy", compactStrategy);
+  }
   if (body.dryRun) {
     args.push("--dry-run");
   }
+  if (!qualityGate) {
+    args.push("--no-quality-gate");
+  }
+  if (analysisOnly) {
+    args.push("--analysis-only");
+  }
+  if (skipPlanning) {
+    args.push("--skip-planning");
+  }
   if (body.skipReview) {
     args.push("--skip-review");
+  }
+  if (skipCodex) {
+    args.push("--skip-codex");
   }
   if (body.agentFallback !== false) {
     args.push("--agent-fallback");
@@ -1631,10 +2659,20 @@ function startUiJob(body, { workspace, script, jobs }) {
     lead,
     reviewer,
     claudeModel,
+    claudePermissionMode,
+    claudeBypassPermissions,
     codexModel,
+    codexProvider,
+    codexSandbox,
+    codexApprovalPolicy,
     claudeEffort,
     codexEffort,
+    compactStrategy,
     task,
+    qualityGate,
+    analysisOnly,
+    skipPlanning,
+    skipCodex,
     agentFallback: body.agentFallback !== false,
     command: formatCommand(process.execPath, args),
     log: ""
@@ -1737,6 +2775,15 @@ function readRunMetaCached(runDir, name, runStats) {
       manifest = {};
     }
   }
+  const statusPath = join(runDir, "status.json");
+  let runStatus = {};
+  if (existsSync(statusPath)) {
+    try {
+      runStatus = JSON.parse(readFileSync(statusPath, "utf8"));
+    } catch {
+      runStatus = {};
+    }
+  }
 
   const modifiedAtMs = Math.max(runStats.mtimeMs, ...filesWithMeta.map((file) => file.mtimeMs));
   const value = {
@@ -1749,11 +2796,22 @@ function readRunMetaCached(runDir, name, runStats) {
     lead: manifest.lead || "",
     reviewer: manifest.reviewer || "",
     claudeModel: manifest.claudeModel || "",
+    claudePermissionMode: manifest.claudePermissionMode || "",
+    claudeBypassPermissions: Boolean(manifest.claudeBypassPermissions),
     codexModel: manifest.codexModel || "",
+    codexProvider: manifest.codexProvider || "",
+    codexSandbox: manifest.codexSandbox || "",
+    codexApprovalPolicy: manifest.codexApprovalPolicy || "",
     effort: manifest.effort || "",
     claudeEffort: manifest.claudeEffort || manifest.effort || "",
     codexEffort: manifest.codexEffort || manifest.effort || "",
+    compactStrategy: manifest.compactStrategy || "auto",
     dryRun: Boolean(manifest.dryRun),
+    qualityGate: manifest.qualityGate !== false,
+    analysisOnly: Boolean(manifest.analysisOnly),
+    skipPlanning: Boolean(manifest.skipPlanning),
+    skipCodex: Boolean(manifest.skipCodex),
+    state: runStatus.state || "",
     files: filesWithMeta.map((file) => ({ name: file.name, size: file.size }))
   };
   READ_CACHE.runMeta.set(runDir, value, { version });
@@ -1955,8 +3013,20 @@ function normalizeEtag(value) {
   return String(value || "").trim().replace(/^W\//, "").replace(/^"|"$/g, "");
 }
 
-function renderUiHtml() {
-  const cached = READ_CACHE.uiHtml.get("index", CACHE_VERSION);
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderUiHtml(workspace = process.cwd()) {
+  const uiWorkspace = resolve(workspace || process.cwd());
+  const uiProjectName = uiWorkspace.split(/[\\/]+/).filter(Boolean).pop() || uiWorkspace;
+  const uiRunsRoot = resolve(uiWorkspace, ".multi-agent", "runs");
+  const uiCacheVersion = `${CACHE_VERSION}:${uiWorkspace}`;
+  const cached = READ_CACHE.uiHtml.get(uiWorkspace, uiCacheVersion);
   if (cached) return cached;
 
   const html = `<!doctype html>
@@ -2310,6 +3380,52 @@ function renderUiHtml() {
       color: var(--muted);
       font-style: italic;
     }
+    .live-steps {
+      display: grid;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .live-steps:empty::before {
+      content: '等待子进程心跳...';
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .step-row {
+      display: grid;
+      grid-template-columns: minmax(110px, 1fr) auto;
+      gap: 8px;
+      align-items: start;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+    }
+    .step-title {
+      color: var(--ink);
+      font-size: 12.5px;
+      font-weight: 700;
+      word-break: break-word;
+    }
+    .step-meta {
+      margin-top: 4px;
+      color: var(--muted);
+      font: 11px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+      word-break: break-word;
+    }
+    .step-state {
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--bg);
+      white-space: nowrap;
+    }
+    .step-state.running { color: var(--warn); border-color: rgba(210,153,34,0.3); }
+    .step-state.complete { color: var(--good); border-color: rgba(63,185,80,0.3); }
+    .step-state.failed { color: var(--bad); border-color: rgba(248,81,73,0.3); }
     /* ── Runs list ── */
     .runs {
       display: grid;
@@ -2512,7 +3628,7 @@ function renderUiHtml() {
       <section>
         <div class="panel-head">
           <h2>任务</h2>
-          <span class="workspace">本地编排器</span>
+          <span class="workspace">${escapeHtml(uiProjectName)}</span>
         </div>
         <div class="form">
           <label>预设
@@ -2562,6 +3678,38 @@ function renderUiHtml() {
               <input id="codexModel" placeholder="默认">
             </label>
           </div>
+          <label>Codex Provider
+            <input id="codexProvider" placeholder="默认或 model_provider 名称">
+          </label>
+          <div class="grid">
+            <label>Claude 权限
+              <select id="claudePermissionMode" title="Claude permission-mode">
+                <option value="bypassPermissions">bypassPermissions（默认）</option>
+                <option value="acceptEdits">acceptEdits</option>
+                <option value="auto">auto</option>
+                <option value="dontAsk">dontAsk</option>
+                <option value="default">default</option>
+                <option value="plan">plan</option>
+              </select>
+            </label>
+            <label>Codex 沙盒
+              <select id="codexSandbox" title="Codex sandbox">
+                <option value="danger-full-access">danger-full-access</option>
+                <option value="workspace-write">workspace-write</option>
+                <option value="read-only">read-only</option>
+                <option value="">按模式默认</option>
+              </select>
+            </label>
+          </div>
+          <label>Codex 审批
+            <select id="codexApprovalPolicy" title="Codex ask-for-approval">
+              <option value="never">never（默认）</option>
+              <option value="on-request">on-request</option>
+              <option value="untrusted">untrusted</option>
+              <option value="on-failure">on-failure</option>
+              <option value="">按编排器默认</option>
+            </select>
+          </label>
           <label>推理强度
             <div class="grid">
               <select id="claudeEffort" title="Claude 推理强度">
@@ -2582,12 +3730,26 @@ function renderUiHtml() {
               </select>
             </div>
           </label>
+          <label>压缩策略
+            <select id="compactStrategy" title="上下文溢出时如何恢复">
+              <option value="auto">自动：同 agent 压缩重试</option>
+              <option value="artifact">产物摘要：基于已有 artifact 重试</option>
+              <option value="agent-native">Agent 原生 compact 优先</option>
+              <option value="split-stage">拆阶段：建议拆成更小任务</option>
+              <option value="none">关闭：失败即停止</option>
+            </select>
+          </label>
           <label>任务描述
             <textarea id="task" placeholder="描述你要让 Claude + Codex 协作完成的本地项目任务…"></textarea>
           </label>
           <div class="checks">
             <label><input id="dryRun" type="checkbox" checked> 只生成提示词</label>
+            <label><input id="analysisOnly" type="checkbox"> 只读阶段</label>
+            <label><input id="skipPlanning" type="checkbox"> 跳过规划</label>
             <label><input id="skipReview" type="checkbox"> 跳过复审</label>
+            <label><input id="skipCodex" type="checkbox"> 跳过 Codex</label>
+            <label><input id="claudeBypassPermissions" type="checkbox"> Claude 跳过权限</label>
+            <label><input id="qualityGate" type="checkbox" checked> 产物质量门禁</label>
             <label><input id="agentFallback" type="checkbox" checked> 网关失败时接力</label>
           </div>
           <div class="actions">
@@ -2603,7 +3765,7 @@ function renderUiHtml() {
       <section>
         <div class="panel-head">
           <h2>阶段预设</h2>
-          <span class="workspace">SynthChat-Dev 成熟化流程</span>
+          <span class="workspace">${escapeHtml(uiProjectName)} 成熟化流程</span>
         </div>
         <div class="recommendations" id="recommendations"></div>
       </section>
@@ -2614,6 +3776,7 @@ function renderUiHtml() {
           <h2>运行任务</h2>
           <span class="status idle" id="jobStatus">空闲</span>
         </div>
+        <div class="live-steps" id="liveSteps"></div>
         <pre class="log" id="log"></pre>
       </section>
       <section>
@@ -2630,7 +3793,7 @@ function renderUiHtml() {
         <div class="panel-head">
           <h2>运行历史</h2>
           <div class="panel-actions">
-            <span class="workspace">.multi-agent/runs</span>
+            <span class="workspace">${escapeHtml(uiRunsRoot)}</span>
             <button class="danger" id="clearRuns" type="button">清空</button>
           </div>
         </div>
@@ -2656,6 +3819,9 @@ function renderUiHtml() {
     var apiCache = new Map();
     var artifactCache = new Map();
     var cacheStatsTimer = null;
+    var projectRoot = ${JSON.stringify(uiWorkspace)};
+    var projectName = ${JSON.stringify(uiProjectName)};
+    var runsRoot = ${JSON.stringify(uiRunsRoot)};
     var workflowText = {
       "pair": {
         label: "日常协作",
@@ -2689,8 +3855,23 @@ function renderUiHtml() {
       }
     };
     function stageTask(stageTitle, stageGoal, deliverables, extra) {
+      var requiredFiles = [
+        "package.json / README.md",
+        "src/App.tsx",
+        "src/panels/ChatExperience.tsx",
+        "src/lib/**",
+        "src-tauri/src/agent.rs",
+        "src-tauri/src/agent/**",
+        "src-tauri/src/llm/**",
+        "src-tauri/src/mcp.rs",
+        "src-tauri/src/skills.rs",
+        "src-tauri/docs/hermes-agent-capability-audit.md",
+        "src/lib/__tests__/**"
+      ].map(function (item) {
+        return "- " + projectRoot + "\\\\" + item;
+      });
       return [
-        "你们正在协作完善 E:\\SynthChat\\SynthChat-Dev，这是一个 Tauri + React + Rust 的桌面 agent 应用。",
+        "你们正在协作完善 " + projectRoot + "，这是一个 Tauri + React + Rust 的桌面 agent 应用。",
         "",
         "当前阶段：" + stageTitle,
         "",
@@ -2698,22 +3879,12 @@ function renderUiHtml() {
         stageGoal,
         "",
         "阶段衔接要求：",
-        "- 先读取 E:\\SynthChat\\Multi-Agent\\.multi-agent\\runs 中最近相关阶段产物，吸收上一阶段结论。",
+        "- 先读取 " + runsRoot + " 中最近相关阶段产物，吸收上一阶段结论。",
         "- 如果上一阶段产物缺失，先基于当前代码库自洽推进，并明确缺失信息。",
         "- 不要重复已经完成的分析；本阶段输出要能作为下一阶段输入。",
         "",
         "必须先读：",
-        "- E:\\SynthChat\\SynthChat-Dev\\package.json / README.md",
-        "- E:\\SynthChat\\SynthChat-Dev\\src\\App.tsx",
-        "- E:\\SynthChat\\SynthChat-Dev\\src\\panels\\ChatExperience.tsx",
-        "- E:\\SynthChat\\SynthChat-Dev\\src\\lib\\**",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\agent.rs",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\agent\\**",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\llm\\**",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\mcp.rs",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\src\\skills.rs",
-        "- E:\\SynthChat\\SynthChat-Dev\\src-tauri\\docs\\hermes-agent-capability-audit.md",
-        "- E:\\SynthChat\\SynthChat-Dev\\src\\lib\\__tests__\\**",
+        requiredFiles.join("\\n"),
         "",
         "工作要求：",
         "- 先只读分析，再提出计划；除非本阶段明确要求实现或修复。",
@@ -2730,25 +3901,26 @@ function renderUiHtml() {
     var recommendations = [
       {
         id: "phase-1-audit",
-        title: "阶段 1：项目体检",
-        desc: "全量理解 SynthChat-Dev 架构、对话链路、agent 能力、测试覆盖和高风险断点。",
+        title: "项目体检",
+        desc: "全量理解 " + projectName + " 架构、对话链路、agent 能力、测试覆盖和高风险断点。",
         workflow: "consensus",
         rounds: 1,
         lead: "codex",
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: true,
         skipReview: false,
         task: stageTask(
           "阶段 1：全量理解项目",
-          "全面理解 SynthChat-Dev 的架构，不要改代码。",
+          "全面理解 " + projectName + " 的架构，不要改代码。",
           "1. 项目架构图：前端、Tauri bridge、Rust agent runtime、LLM transport、MCP、skills、store、chat UI。\\n2. 对话链路时序图：用户输入到 assistant 消息落 UI 的全过程。\\n3. agent 能力地图：模型、工具、记忆、审批、队列、运行记录、MCP、技能、插件、浏览器/终端/文件能力。\\n4. 当前测试覆盖地图。\\n5. 最大 20 个高风险断点。",
           "验收：必须引用具体文件路径和函数/模块，不得提出泛泛建议。"
         )
       },
       {
         id: "phase-2-matrix",
-        title: "阶段 2：主流能力矩阵",
+        title: "主流能力矩阵",
         desc: "借鉴 Claude Code、Codex、Windsurf、LangGraph、AutoGen、CrewAI、OpenHands 的关键机制。",
         workflow: "consensus",
         rounds: 1,
@@ -2756,17 +3928,18 @@ function renderUiHtml() {
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: true,
         skipReview: false,
         task: stageTask(
           "阶段 2：主流 agent 能力借鉴",
-          "基于官方文档和 SynthChat-Dev 现状，产出可吸收能力矩阵；不要照搬实现。",
-          "每行包含：参考对象、核心机制、SynthChat-Dev 当前是否已有类似实现、应该借鉴的最小功能、不应现阶段实现的复杂功能、对话链路收益、测试方式。\\n优先级：P0 = 直接影响对话链路成功率；P1 = 影响成熟桌面体验；P2 = 长期增强。",
+          "基于官方文档和 " + projectName + " 现状，产出可吸收能力矩阵；不要照搬实现。",
+          "每行包含：参考对象、核心机制、" + projectName + " 当前是否已有类似实现、应该借鉴的最小功能、不应现阶段实现的复杂功能、对话链路收益、测试方式。\\n优先级：P0 = 直接影响对话链路成功率；P1 = 影响成熟桌面体验；P2 = 长期增强。",
           "重点对象：Claude Code subagents/hooks/memory/MCP/permissions/sessions；Codex sandbox/approval/review/AGENTS.md；Windsurf memories/rules/skills/workflows/MCP；LangGraph durable execution/streaming/HITL/checkpoint；AutoGen/CrewAI 多 agent 编排；OpenHands runtime/sandbox/tools。"
         )
       },
       {
         id: "phase-3-test-design",
-        title: "阶段 3：链路测试设计",
+        title: "链路测试设计",
         desc: "设计真实可执行的 agent 对话链路测试方案，先不修 bug。",
         workflow: "pair",
         rounds: 1,
@@ -2774,17 +3947,18 @@ function renderUiHtml() {
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: true,
         skipReview: false,
         task: stageTask(
           "阶段 3：对话链路测试设计",
-          "为 SynthChat-Dev 设计真实可执行的 agent 对话链路测试方案，先不要修 bug。",
+          "为 " + projectName + " 设计真实可执行的 agent 对话链路测试方案，先不要修 bug。",
           "测试必须覆盖：普通聊天、流式输出、thinking/tool 展示、agent 选择、mock 文件/记忆/MCP 工具、审批/拒绝/取消、provider/tool/stream 错误恢复、刷新后持久化、agent queue、MessageList/ToolMessage/ThinkingCards/ManagedProcessMessage UI 可见性。",
           "产物：测试用例清单；哪些用 Vitest；哪些用 Rust cargo test；哪些需要 Tauri/mock harness；最小可先通过的 MVP 测试集。"
         )
       },
       {
         id: "phase-4-test-harness",
-        title: "阶段 4：测试闭环实现",
+        title: "测试闭环实现",
         desc: "实现最小测试闭环，让对话链路可被自动验证。",
         workflow: "ensemble",
         rounds: 2,
@@ -2792,6 +3966,7 @@ function renderUiHtml() {
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: false,
         skipReview: false,
         task: stageTask(
           "阶段 4：先建可测闭环",
@@ -2802,7 +3977,7 @@ function renderUiHtml() {
       },
       {
         id: "phase-5-feature-sim",
-        title: "阶段 5：功能组模拟修复",
+        title: "功能组修复",
         desc: "每次只拿一组 agent 功能，先复现再最小修复并补回归。",
         workflow: "ensemble",
         rounds: 2,
@@ -2810,35 +3985,37 @@ function renderUiHtml() {
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: false,
         skipReview: false,
         task: stageTask(
           "阶段 5：真实模拟所有 agent 功能",
-          "基于阶段 4 的测试 harness，真实模拟 SynthChat-Dev 的 agent 功能链路。本轮先选择最高风险的一组功能处理。",
+          "基于阶段 4 的测试 harness，真实模拟 " + projectName + " 的 agent 功能链路。本轮先选择最高风险的一组功能处理。",
           "能力组：A 记忆与 persona；B MCP 与 tool search；C 文件/终端/浏览器工具；D approval/abort/safety；E agent queue/run management；F provider transport/fallback；G UI streaming/tool cards/error display。",
           "要求：先写失败测试或复现脚本；再做最小修复；不允许为了过测试删除真实逻辑；修复后补充回归用例。"
         )
       },
       {
         id: "phase-6-hardening",
-        title: "阶段 6：成熟化升级",
+        title: "成熟化升级",
         desc: "从功能能跑升级到成熟桌面 agent 应用，输出 P0/P1/P2 路线图并执行 P0。",
         workflow: "swarm",
-        rounds: 1,
+        rounds: 2,
         lead: "codex",
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: false,
         skipReview: false,
         task: stageTask(
           "阶段 6：成熟桌面 agent 应用优化",
-          "把 SynthChat-Dev 从功能能跑升级到成熟桌面 agent 应用。",
+          "把 " + projectName + " 从功能能跑升级到成熟桌面 agent 应用。",
           "按这些维度给升级计划并优先执行 P0：稳定性、安全性、可观测性、用户体验、记忆系统、扩展性、测试成熟度、打包发布。",
           "输出 P0/P1/P2 路线图，每个 P0 必须可测试。执行时先拆解，再用多轮推进落地。"
         )
       },
       {
         id: "phase-7-release-review",
-        title: "阶段 7：最终复审",
+        title: "最终复审",
         desc: "发版前双重复审，判断是否达到成熟桌面 agent MVP。",
         workflow: "auto-review",
         rounds: 1,
@@ -2846,6 +4023,7 @@ function renderUiHtml() {
         reviewer: "claude",
         agentFallback: true,
         dryRun: false,
+        analysisOnly: true,
         skipReview: false,
         task: stageTask(
           "阶段 7：最终验收",
@@ -2984,12 +4162,22 @@ function renderUiHtml() {
         rounds: Number(el("rounds").value || 1),
         timeoutMin: Number(el("timeoutMin").value || 30),
         claudeModel: el("claudeModel").value,
+        claudePermissionMode: el("claudePermissionMode").value,
+        claudeBypassPermissions: el("claudeBypassPermissions").checked,
         codexModel: el("codexModel").value,
+        codexProvider: el("codexProvider").value,
+        codexSandbox: el("codexSandbox").value,
+        codexApprovalPolicy: el("codexApprovalPolicy").value,
         claudeEffort: el("claudeEffort").value,
         codexEffort: el("codexEffort").value,
+        compactStrategy: el("compactStrategy").value,
         task: el("task").value,
         dryRun: el("dryRun").checked,
+        qualityGate: el("qualityGate").checked,
+        analysisOnly: el("analysisOnly").checked,
+        skipPlanning: el("skipPlanning").checked,
         skipReview: el("skipReview").checked,
+        skipCodex: el("skipCodex").checked,
         agentFallback: el("agentFallback").checked
       };
     }
@@ -3002,12 +4190,22 @@ function renderUiHtml() {
       el("rounds").value = config.rounds || 1;
       el("timeoutMin").value = config.timeoutMin || 30;
       el("claudeModel").value = config.claudeModel || "";
+      el("claudePermissionMode").value = config.claudePermissionMode || "bypassPermissions";
+      el("claudeBypassPermissions").checked = Boolean(config.claudeBypassPermissions);
       el("codexModel").value = config.codexModel || "";
+      el("codexProvider").value = config.codexProvider || "";
+      el("codexSandbox").value = config.codexSandbox || "danger-full-access";
+      el("codexApprovalPolicy").value = config.codexApprovalPolicy || "never";
       el("claudeEffort").value = config.claudeEffort || "";
       el("codexEffort").value = config.codexEffort || "";
+      el("compactStrategy").value = config.compactStrategy || "auto";
       el("task").value = config.task || "";
       el("dryRun").checked = Boolean(config.dryRun);
+      el("qualityGate").checked = config.qualityGate !== false;
+      el("analysisOnly").checked = Boolean(config.analysisOnly);
+      el("skipPlanning").checked = Boolean(config.skipPlanning);
       el("skipReview").checked = Boolean(config.skipReview);
+      el("skipCodex").checked = Boolean(config.skipCodex);
       el("agentFallback").checked = config.agentFallback !== false;
     }
 
@@ -3061,7 +4259,10 @@ function renderUiHtml() {
       if (item.task) el("task").value = item.task;
       if (item.title) el("presetName").value = item.title;
       if ("dryRun" in item) el("dryRun").checked = Boolean(item.dryRun);
+      el("qualityGate").checked = item.qualityGate !== false;
+      if ("analysisOnly" in item) el("analysisOnly").checked = Boolean(item.analysisOnly);
       if ("skipReview" in item) el("skipReview").checked = Boolean(item.skipReview);
+      el("skipCodex").checked = Boolean(item.skipCodex);
       el("agentFallback").checked = item.agentFallback !== false;
     }
 
@@ -3081,14 +4282,25 @@ function renderUiHtml() {
           return '<button class="file" data-run="' + encodeURIComponent(run.name)
             + '" data-file="' + encodeURIComponent(file.name) + '">' + esc(file.name) + '</button>';
         }).join("");
-        var statusClass = run.dryRun ? 'dry-run' : 'complete';
-        var statusLabel = run.dryRun ? statusText('dry-run') : statusText('run');
+        var state = run.state || (run.dryRun ? 'dry-run' : 'complete');
+        var badgeClass = run.dryRun ? 'dry-run' : statusClass(state);
+        var statusLabel = run.dryRun ? statusText('dry-run') : statusText(state);
         var chips = [
           '<span class="meta-chip">' + esc(run.workflow || '-') + '</span>',
           '<span class="meta-chip">主实现: ' + esc(run.lead || '-') + '</span>',
           '<span class="meta-chip">复审: ' + esc(run.reviewer || '-') + '</span>',
           (run.claudeEffort || run.codexEffort) ? '<span class="meta-chip">强度: ' + esc(run.claudeEffort || '默认') + '/' + esc(run.codexEffort || '默认') + '</span>' : '',
+          run.compactStrategy ? '<span class="meta-chip">压缩: ' + esc(run.compactStrategy) + '</span>' : '',
+          run.claudePermissionMode ? '<span class="meta-chip">Claude 权限: ' + esc(run.claudePermissionMode) + '</span>' : '',
+          run.claudeBypassPermissions ? '<span class="meta-chip">Claude bypass</span>' : '',
+          run.codexSandbox ? '<span class="meta-chip">Codex 沙盒: ' + esc(run.codexSandbox) + '</span>' : '',
+          run.codexApprovalPolicy ? '<span class="meta-chip">Codex 审批: ' + esc(run.codexApprovalPolicy) + '</span>' : '',
           (run.claudeModel || run.codexModel) ? '<span class="meta-chip">模型: ' + esc(run.claudeModel || '默认') + '/' + esc(run.codexModel || '默认') + '</span>' : '',
+          run.codexProvider ? '<span class="meta-chip">Provider: ' + esc(run.codexProvider) + '</span>' : '',
+          run.analysisOnly ? '<span class="meta-chip">只读阶段</span>' : '',
+          run.skipPlanning ? '<span class="meta-chip">跳过规划</span>' : '',
+          run.qualityGate === false ? '<span class="meta-chip">门禁: 关闭</span>' : '',
+          run.skipCodex ? '<span class="meta-chip">Codex: 跳过</span>' : '',
           run.modifiedAt ? '<span class="meta-chip">' + esc(run.modifiedAt) + '</span>' : ''
         ].join('');
         return '<div class="run">'
@@ -3097,8 +4309,78 @@ function renderUiHtml() {
           +   '<div class="meta">' + chips + '</div>'
           +   (files ? '<div class="files">' + files + '</div>' : '')
           + '</div>'
-          + '<span class="status ' + statusClass + '">' + statusLabel + '</span>'
+          + '<span class="status ' + badgeClass + '">' + statusLabel + '</span>'
           + '</div>';
+    }
+
+    function parseKeyValues(text) {
+      var data = {};
+      String(text || "").trim().split(/\s+/).forEach(function (part) {
+        var index = part.indexOf("=");
+        if (index <= 0) return;
+        data[part.slice(0, index)] = part.slice(index + 1);
+      });
+      return data;
+    }
+
+    function stepStateText(state) {
+      return {
+        running: "执行中",
+        complete: "完成",
+        failed: "失败"
+      }[state] || "等待";
+    }
+
+    function renderLiveSteps(log) {
+      var steps = [];
+      var byLabel = {};
+      String(log || "").split(/\r?\n/).forEach(function (line) {
+        var match = line.match(/^(start|running|exit)\s+(\S+)\s*(.*)$/);
+        if (!match) return;
+        var phase = match[1];
+        var label = match[2];
+        var data = parseKeyValues(match[3]);
+        var step = byLabel[label];
+        if (!step) {
+          step = {
+            label: label,
+            state: "running",
+            agent: data.agent || "",
+            pid: data.pid || "",
+            elapsed: "",
+            stdout: "",
+            stderr: "",
+            lastOutput: "",
+            artifact: ""
+          };
+          byLabel[label] = step;
+          steps.push(step);
+        }
+        step.state = phase === "exit" ? (data.code === "0" ? "complete" : "failed") : "running";
+        step.agent = data.agent || step.agent || "";
+        step.pid = data.pid || step.pid || "";
+        step.elapsed = data.elapsed || step.elapsed || "";
+        step.stdout = data.stdout || step.stdout || "";
+        step.stderr = data.stderr || step.stderr || "";
+        step.lastOutput = data.lastOutput || step.lastOutput || "";
+        step.artifact = data.artifact || step.artifact || "";
+      });
+      el("liveSteps").innerHTML = steps.map(function (step) {
+        var meta = [
+          step.agent ? "agent=" + step.agent : "",
+          step.pid ? "pid=" + step.pid : "",
+          step.elapsed ? "elapsed=" + step.elapsed : "",
+          step.stdout ? "stdout=" + step.stdout : "",
+          step.stderr ? "stderr=" + step.stderr : "",
+          step.lastOutput ? "lastOutput=" + step.lastOutput : "",
+          step.artifact ? "artifact=" + step.artifact : ""
+        ].filter(Boolean).join(" · ");
+        return '<div class="step-row">'
+          + '<div><div class="step-title">' + esc(step.label) + '</div>'
+          + '<div class="step-meta">' + esc(meta || "等待首次心跳") + '</div></div>'
+          + '<span class="step-state ' + esc(step.state) + '">' + esc(stepStateText(step.state)) + '</span>'
+          + '</div>';
+      }).join("");
     }
 
     async function loadRuns(options) {
@@ -3154,6 +4436,7 @@ function renderUiHtml() {
       el("start").disabled = true;
       el("start").textContent = "运行中...";
       el("log").textContent = "";
+      renderLiveSteps("");
       el("jobStatus").textContent = statusText("starting");
       el("jobStatus").className = "status running";
       var job = await fetch("/api/run", {
@@ -3172,6 +4455,7 @@ function renderUiHtml() {
       el("jobStatus").textContent = statusText(status);
       el("jobStatus").className = "status " + statusClass(status);
       el("log").textContent = job.log || "";
+      renderLiveSteps(job.log || "");
       el("log").scrollTop = el("log").scrollHeight;
       if (job.status === "running") {
         setTimeout(pollJob, 900);
@@ -3249,11 +4533,21 @@ function renderUiHtml() {
   </script>
 </body>
 </html>`;
-  READ_CACHE.uiHtml.set("index", html, { version: CACHE_VERSION });
+  READ_CACHE.uiHtml.set(uiWorkspace, html, { version: uiCacheVersion });
   return html;
 }
 
-function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = false, completionFile = "" }) {
+function runProcess(command, args, {
+  cwd,
+  input = "",
+  timeoutMs,
+  allowFailure = false,
+  completionFile = "",
+  label = "",
+  agent = "",
+  runDir = "",
+  heartbeatMs = DEFAULT_HEARTBEAT_MS
+}) {
   return new Promise((resolveProcess, reject) => {
     const spawnSpec = resolveSpawnSpec(command, args);
     const child = spawn(spawnSpec.command, spawnSpec.args, {
@@ -3266,15 +4560,57 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
     let stdout = "";
     let stderr = "";
     let finished = false;
+    const startedAt = Date.now();
+    const progressLabel = label || "";
     let artifactSize = -1;
     let artifactMtimeMs = -1;
     let artifactChangedAt = 0;
+    let stdoutChangedAt = 0;
+    let stderrChangedAt = 0;
+
+    if (progressLabel) {
+      console.log(`start   ${progressLabel} agent=${agent || command} pid=${child.pid || "-"} timeout=${formatDuration(timeoutMs)}`);
+      recordRunEvent(runDir, {
+        phase: "start",
+        label: progressLabel,
+        agent: agent || command,
+        pid: child.pid || "",
+        timeout: formatDuration(timeoutMs),
+        command: formatCommand(command, args),
+        artifact: completionFile ? formatArtifactProgress(completionFile) : ""
+      });
+    }
 
     const finish = (result) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       if (artifactTimer) clearInterval(artifactTimer);
+      if (progressTimer) clearInterval(progressTimer);
+      if (progressLabel) {
+        const exitEvent = {
+          phase: "exit",
+          label: progressLabel,
+          agent: agent || command,
+          pid: child.pid || "",
+          code: result.code,
+          elapsed: formatDuration(Date.now() - startedAt),
+          stdout: formatBytes(stdout),
+          stderr: formatBytes(stderr),
+          lastOutputAge: formatLastOutputAge(stdoutChangedAt, stderrChangedAt),
+          artifact: completionFile ? formatArtifactProgress(completionFile) : ""
+        };
+        console.log([
+          `exit    ${progressLabel}`,
+          `code=${result.code}`,
+          `elapsed=${exitEvent.elapsed}`,
+          `stdout=${exitEvent.stdout}`,
+          `stderr=${exitEvent.stderr}`,
+          `lastOutput=${exitEvent.lastOutputAge}`,
+          completionFile ? `artifact=${exitEvent.artifact}` : ""
+        ].filter(Boolean).join(" "));
+        recordRunEvent(runDir, exitEvent);
+      }
       resolveProcess(result);
     };
 
@@ -3283,6 +4619,7 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
       finished = true;
       clearTimeout(timer);
       if (artifactTimer) clearInterval(artifactTimer);
+      if (progressTimer) clearInterval(progressTimer);
       reject(error);
     };
 
@@ -3332,12 +4669,41 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
       }, 1000)
       : null;
 
+    const progressTimer = progressLabel
+      ? setInterval(() => {
+        if (finished) return;
+        const progressEvent = {
+          phase: "running",
+          label: progressLabel,
+          agent: agent || command,
+          pid: child.pid || "",
+          elapsed: formatDuration(Date.now() - startedAt),
+          stdout: formatBytes(stdout),
+          stderr: formatBytes(stderr),
+          lastOutputAge: formatLastOutputAge(stdoutChangedAt, stderrChangedAt),
+          artifact: completionFile ? formatArtifactProgress(completionFile) : ""
+        };
+        console.log([
+          `running ${progressLabel}`,
+          `pid=${progressEvent.pid || "-"}`,
+          `elapsed=${progressEvent.elapsed}`,
+          `stdout=${progressEvent.stdout}`,
+          `stderr=${progressEvent.stderr}`,
+          `lastOutput=${progressEvent.lastOutputAge}`,
+          completionFile ? `artifact=${progressEvent.artifact}` : ""
+        ].filter(Boolean).join(" "));
+        recordRunEvent(runDir, progressEvent);
+      }, heartbeatMs)
+      : null;
+
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
+      stdoutChangedAt = Date.now();
     });
 
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString();
+      stderrChangedAt = Date.now();
     });
 
     child.on("error", (error) => {
@@ -3363,6 +4729,40 @@ function runProcess(command, args, { cwd, input = "", timeoutMs, allowFailure = 
     }
     child.stdin.end();
   });
+}
+
+function formatDuration(ms) {
+  const safeMs = Math.max(0, Number(ms) || 0);
+  const totalSeconds = Math.round(safeMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes <= 0) return `${seconds}s`;
+  return `${minutes}m${String(seconds).padStart(2, "0")}s`;
+}
+
+function formatLastOutputAge(stdoutChangedAt, stderrChangedAt) {
+  const last = Math.max(Number(stdoutChangedAt) || 0, Number(stderrChangedAt) || 0);
+  if (!last) return "none";
+  return `${formatDuration(Date.now() - last)}ago`;
+}
+
+function formatBytes(text) {
+  const bytes = Buffer.byteLength(String(text || ""), "utf8");
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
+
+function formatArtifactProgress(file) {
+  if (!file || !existsSync(file)) return "pending";
+  try {
+    const stats = statSync(file);
+    if (!stats.isFile()) return "not-file";
+    const ageMs = Date.now() - stats.mtimeMs;
+    return `${stats.size}B,updated=${formatDuration(ageMs)}ago`;
+  } catch {
+    return "unreadable";
+  }
 }
 
 function formatProcessFailure(command, args, result) {
@@ -3457,6 +4857,12 @@ function validateWorkflow(workflow) {
   }
 }
 
+function validateClaudePermissionMode(mode) {
+  if (!CLAUDE_PERMISSION_MODES.has(mode)) {
+    throw new Error("claude permission mode must be one of: acceptEdits, auto, bypassPermissions, default, dontAsk, plan");
+  }
+}
+
 function validateClaudeEffort(effort) {
   if (!CLAUDE_EFFORTS.has(effort)) {
     throw new Error("claude effort must be one of: low, medium, high, xhigh, max");
@@ -3466,6 +4872,24 @@ function validateClaudeEffort(effort) {
 function validateCodexEffort(effort) {
   if (!CODEX_EFFORTS.has(effort)) {
     throw new Error("codex effort must be one of: minimal, low, medium, high, xhigh");
+  }
+}
+
+function validateCodexSandbox(sandbox) {
+  if (!CODEX_SANDBOXES.has(sandbox)) {
+    throw new Error("codex sandbox must be one of: read-only, workspace-write, danger-full-access");
+  }
+}
+
+function validateCodexApprovalPolicy(policy) {
+  if (!CODEX_APPROVAL_POLICIES.has(policy)) {
+    throw new Error("codex approval policy must be one of: untrusted, on-failure, on-request, never");
+  }
+}
+
+function validateCompactStrategy(strategy) {
+  if (!COMPACT_STRATEGIES.has(strategy)) {
+    throw new Error("compact strategy must be one of: auto, none, artifact, agent-native, split-stage");
   }
 }
 
@@ -3539,12 +4963,23 @@ Options:
   --claude-model <model>   Claude model override, or CC_TEAM_CLAUDE_MODEL
   --codex-model <model>    Codex model override, or CC_TEAM_CODEX_MODEL
   --codex-provider <name>  Codex model_provider override, or CC_TEAM_CODEX_PROVIDER
+  --claude-permission-mode <mode>
+                            Claude permission mode, defaults to bypassPermissions
+  --claude-bypass-permissions
+                            Add Claude --dangerously-skip-permissions
+  --codex-sandbox <mode>    Codex sandbox: read-only, workspace-write, danger-full-access; default danger-full-access
+  --codex-approval-policy <policy>
+                            Codex approval: untrusted, on-failure, on-request, never; default never
   --claude-effort <level>  Claude effort: low, medium, high, xhigh, max
   --codex-effort <level>   Codex effort: minimal, low, medium, high, xhigh
   --effort <level>         Compatibility alias applied to both agents when valid
+  --compact-strategy <s>   auto, none, artifact, agent-native, split-stage
   --from <run-dir>         Reuse an existing run directory
   --task-file <file>       Read the task from a file
   --dry-run                Write prompts and command files without invoking agents
+  --analysis-only          Run the selected workflow as a read-only stage artifact
+  --no-quality-gate        Disable artifact quality checks and Claude stdout retry
+  --skip-planning          Skip initial dual planning and use task text as the brief
   --skip-review            Skip review after implementation
   --skip-codex             Skip Codex branches and write trace artifacts
   --timeout-min <n>        Per-agent timeout in minutes, defaults to 30
