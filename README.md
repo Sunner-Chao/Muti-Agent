@@ -1,4 +1,14 @@
 # Claude + Codex Team
++
+
+## 项目事实速览
+
+本地 Claude Code + Codex CLI 多 Agent 编排器。
+
+**运行与开发**：Node.js >=20；`npm install && npm link`，使用 `cc-team doctor/probe/plan`。
+
+**边界与安全**：模型、第三方 API、支付渠道、桌面自动化、OCR 和外部数据源均受其自身授权、限额和兼容性约束；不要把演示数据或测试通过当作生产 SLA。禁止提交密钥、令牌、个人数据、模型文件和生产日志。许可证以仓库 LICENSE/NOTICE 及第三方组件声明为准。
+
 
 一个轻量本地编排器，让 `claude` CLI 和 `codex` CLI 以多 agent 方式协作开发。
 
